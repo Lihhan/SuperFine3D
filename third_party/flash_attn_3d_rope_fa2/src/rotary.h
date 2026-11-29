@@ -160,11 +160,11 @@ __forceinline__ __device__ void copy_rotary_contiguous(Tensor<Engine0, Layout0> 
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Lever B no-tables variant: 3D-RoPE rotation with cos/sin computed
+// No-tables variant: 3D-RoPE rotation with cos/sin computed
 // inline in registers from per-token coords. Mirrors
 // copy_rotary_interleaved's interface and semantics but replaces
 // (Cos, Sin) gmem tensors with (coords_ptr, chunk_dim, base,
-// coord_scale). Per cycle 5p Lever C analysis: at small rotary_dim the
+// coord_scale). At small rotary_dim the
 // gmem traffic of cos/sin tables dominates the cost; computing inline
 // in registers from a 3-fp32-per-token coord load is cheaper.
 //
@@ -228,14 +228,13 @@ __forceinline__ __device__ void apply_rotary_3d_inline_interleaved(
                             const int axis = col / chunk_dim;
                             const int pair_idx = (col % chunk_dim) >> 1;
                             const float coord = (axis == 0 ? c0 : axis == 1 ? c1 : c2);
-                            // Iter 4: explicit libdevice precise __nv_sincosf — gives
+                            // Explicit libdevice precise __nv_sincosf — gives
                             // ~1 ULP precision (matches Triton's tl.math.cos/sin) at
                             // single-precision speed. Bypasses --use_fast_math which
                             // only rewrites the unqualified `sincosf`/`__sincosf` calls.
-                            // Iter 3 v2 (double-precision sincos) was correct but slow:
-                            // production-scale fwd 1.795 ms vs 0.512 ms for table path
-                            // (cycle 5q perf check 2026-05-06). Iter 4 restores inline
-                            // as the bandwidth-bound winner over tables.
+                            // Double-precision sincos is also correct but ~3.5x slower
+                            // than the table path; single precision keeps the inline
+                            // variant ahead of the tables.
                             const float inv_freq =
                                 expf(-((float)pair_idx) / ((float)half_dim) * log_base);
                             const float angle = coord * inv_freq;
@@ -265,14 +264,13 @@ __forceinline__ __device__ void apply_rotary_3d_inline_interleaved(
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// Stage 4 v2: register-side inverse rotation on the GMM accumulator
-// (before the smem write). Rationale: the original Stage 4 pattern read
-// sdK/sdQ via gmem_tiled_copy_QKV but the smem was WRITTEN via a different
-// copy atom (smem_tiled_copy_dKV / smem_tiled_copy_dQ). Partition
-// mismatch between the two atoms leaves a subset of channels unrotated,
-// causing biased gradients that pass single-step parity (averaged tol)
-// but accumulate across training steps into wrong-direction trajectory
-// (val mIoU 0.06 vs 0.35 in A/B v2).
+// Register-side inverse rotation on the GMM accumulator (before the smem
+// write). Rationale: rotating sdK/sdQ in smem would read them via
+// gmem_tiled_copy_QKV although the smem was WRITTEN via a different copy
+// atom (smem_tiled_copy_dKV / smem_tiled_copy_dQ). The partition mismatch
+// between the two atoms leaves a subset of channels unrotated: the
+// gradients are biased in a way that passes single-step parity (averaged
+// tolerance) but accumulates over training steps.
 //
 // This helper bypasses smem entirely: applies R(-θ) directly to the
 // register fragment using thr_mma.partition_C(identity) to derive the
@@ -297,9 +295,9 @@ __forceinline__ __device__ void apply_rotary_3d_inline_interleaved(
 // in gmem as bf16 between upstream-FA-bwd and Triton-inverse-prerotate).
 // Without the round-trip, the fork rotates full-precision fp32 acc
 // values, producing systematically different per-element output that
-// compounds via chain rule across depth (cycle 5q triangulation:
-// fork drifts 3.4× more than Triton from the pyref at depth=14;
-// `~/.claude/projects/.../memory/project_stage4_v2_triangulation_results.md`).
+// compounds via the chain rule across depth (at depth 14 the
+// unrounded kernel drifted 3.4× more than the Triton path from an fp32
+// reference).
 // `coords_override` (MSGA combined indexed×fused): when non-null, the inline
 // variant reads coords from this table instead of params.coords_3d_ptr. The
 // dK epilogue passes the K-side coords (params.coords_3d_k_ptr — the gathered
@@ -366,11 +364,11 @@ __forceinline__ __device__ void apply_acc_inverse_rotary_3d(
             float cos_a, sin_a;
             if (inline_mode) {
                 const float coord = (axis == 0 ? c0 : axis == 1 ? c1 : c2);
-                // Iter 4: explicit libdevice precise __nv_sincosf (~1 ULP,
+                // Explicit libdevice precise __nv_sincosf (~1 ULP,
                 // matches Triton's tl.math.cos/sin) at float speed. Bypasses
                 // --use_fast_math which only rewrites unqualified `sincosf`/
-                // `__sincosf`. Iter 3 v2 (double-precision sincos) was correct
-                // but slow; this restores inline as the perf winner.
+                // `__sincosf`. Double-precision sincos is also correct but
+                // slow.
                 const float inv_freq =
                     expf(-((float)pair_idx) / ((float)half_chunk) * log_base);
                 const float angle = coord * inv_freq;

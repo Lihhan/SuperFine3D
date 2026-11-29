@@ -1,8 +1,5 @@
 """grid_sdpa: cell-internal sparse self-attention via FlashAttention varlen.
 
-Implements the interface contract documented in
-``autoresearch/threads/grid_sdpa/0_expectations/interface_design.md``.
-
 The model side passes raw Q, K, V plus per-token coordinates and a list of
 ``GridAttentionPrep`` partitions. Each partition is a complete non-overlapping
 cover of the N tokens by spatial cells. Inside each partition, attention runs
@@ -49,9 +46,8 @@ _FUSED_INLINE_FALLBACK_WARNED: set = set()
 # Drained via `pop_instability_telemetry()`. Values are floats; on rank>0 these
 # are still populated (the trainer will only read the rank-0 copy).
 #
-# Motivation: cycle 5b/5c PNT-Grid runs collapsed at val mIoU after train-loss
-# drift that we had no telemetry for. The post-RoPE max-abs is the most direct
-# observable for the "Nyquist saturation -> unbounded gradient" hypothesis.
+# The post-RoPE max-abs is the most direct observable for RoPE-induced
+# instability ("Nyquist saturation -> unbounded gradient").
 _INSTABILITY: dict[str, float] = {
     "q_post_rope_max_abs": 0.0,
     "k_post_rope_max_abs": 0.0,
@@ -63,8 +59,8 @@ _INSTABILITY: dict[str, float] = {
 def pop_instability_telemetry() -> dict[str, float]:
     """Return current per-forward telemetry and reset to zeros for the next forward.
 
-    Should be called once per training iteration (e.g., from the model's
-    Segmentor.forward at the very end). Safe to call from any rank.
+    Should be called once per training iteration (e.g., at the end of the
+    model's forward). Safe to call from any rank.
     """
     out = dict(_INSTABILITY)
     _INSTABILITY["q_post_rope_max_abs"] = 0.0
@@ -118,7 +114,7 @@ def permute_from_sorted(x_sorted: torch.Tensor, prep: GridAttentionPrep) -> torc
     return x_sorted.index_select(0, prep.inv_perm)
 
 
-@torch.library.custom_op("pnt_grid_sdpa::permute_rows", mutates_args=())
+@torch.library.custom_op("grid_sdpa::permute_rows", mutates_args=())
 def permute_rows(x: torch.Tensor, perm: torch.Tensor,
                  inv_perm: torch.Tensor) -> torch.Tensor:
     """Permutation-aware ``x.index_select(0, perm)``: bit-identical forward and
@@ -187,9 +183,10 @@ def grid_sdpa_with_sorted(
     - ``use_fused_rope=False`` (default): pre-rotate Q,K via the Triton kernel,
       pack QKV, call upstream `flash_attn_varlen_qkvpacked_func`. Production
       path; backward parity verified end-to-end.
-    - ``use_fused_rope=True``: pack raw Q,K,V, dispatch to the FA-3 vendored
-      fork with ``coords`` — kernel rotates Q,K in smem during forward,
-      hybrid backward applies inverse rotation to dQ,dK. Lever B path.
+    - ``use_fused_rope=True``: pack raw Q,K,V, dispatch to a fused-RoPE
+      FlashAttention kernel (``flash_attn_3d_rope``, not included in this
+      release) with ``coords`` — the kernel rotates Q,K in smem during
+      forward and inverse-rotates dQ,dK in backward.
 
     flash_attn requires fp16 / bf16 — if the input is fp32 we cast to bf16
     for the kernel call and back to the input dtype on output.
@@ -200,39 +197,31 @@ def grid_sdpa_with_sorted(
     forces a device-host sync — **incompatible with cuda-graph capture**.
     Pass ``enable_telemetry=False`` from cuda-graph contexts (training
     loops that wrap forward in ``torch.cuda.CUDAGraph``). Only affects
-    the unfused path; Lever B path doesn't run telemetry.
+    the unfused path; the fused path doesn't run telemetry.
     """
     assert q_sorted.dim() == 3 and k_sorted.dim() == 3 and v_sorted.dim() == 3
     assert q_sorted.shape == k_sorted.shape == v_sorted.shape
 
     # Auto-derive corrected chunk_dim_per_axis when caller passes None.
-    # All production paths (PNT_Segmentor → GridAttention) explicitly pick
-    # the right value; this default is for standalone / bench callers.
+    # Model call sites pick the value explicitly; this default is for
+    # standalone / bench callers.
     if chunk_dim is None:
         from .prerotate_rope_triton import compute_chunk_dim_per_axis
         head_dim = q_sorted.shape[-1]
         chunk_dim = compute_chunk_dim_per_axis(head_dim)
 
-    # The FA-3 vendored fork's INLINE-coords rotary kernel requires the rotary
-    # span (3*chunk_dim) to be a multiple of 16 (flash_api.cpp host check). The
-    # maximal-even chunk_dim often isn't — e.g. head_dim=64 -> 20 -> 60 -> 60%16
-    # != 0 — so fusing inline would raise on sm_90. Fall back to the
-    # Triton-prerotate path (correctness-equivalent, the production reference)
-    # whenever inline fusion would violate it. The rotary-TABLE variant pads to
-    # %16 internally, so it stays exempt. Done unconditionally (not arch-gated)
-    # so the model behaves identically on sm_89 and sm_90; the fused kernel is a
-    # perf optimization, never a correctness requirement.
-    # (Removed 2026-06-11) The (3*chunk_dim) % 16 inline fallback is obsolete:
-    # the FA-3 fork now identity-pads the rotary tail in-kernel (channels in
-    # [3*chunk_dim, rotary_dim_padded) get cos=1/sin=0), so the max-channels
-    # split (chunk_dim = 2*(head_dim//6), e.g. 20 at head_dim=64) runs the
-    # fused inline path directly.
+    # No (3*chunk_dim) % 16 fallback is needed for the fused inline path: the
+    # kernel identity-pads the rotary tail (channels in [3*chunk_dim,
+    # rotary_dim_padded) get cos=1/sin=0), so the max-channels split
+    # (chunk_dim = 2*(head_dim//6), e.g. 20 at head_dim=64) runs fused
+    # directly. The fused kernel is a perf optimization, never a correctness
+    # requirement.
 
     # cu_seqlens must be int32 contiguous on the same device.
     cu_seqlens = cu_seqlens.to(torch.int32)
 
     if use_fused_rope:
-        # Lever B path: pack raw Q,K,V; let the fused kernel rotate.
+        # Fused path: pack raw Q,K,V; let the fused kernel rotate.
         qkv = torch.stack([q_sorted, k_sorted, v_sorted], dim=1)
         in_dtype = qkv.dtype
         if in_dtype not in (torch.float16, torch.bfloat16):

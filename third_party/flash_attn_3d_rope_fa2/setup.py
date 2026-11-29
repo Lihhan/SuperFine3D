@@ -1,7 +1,5 @@
 """Build script for flash_attn_3d_rope — vendored fork of flash_attn 2.8.3 with
-3D-RoPE-fused FlashAttention varlen kernel (Lever B).
-
-Phase 0 status: namespace-renamed verbatim port. RoPE fusion lands in Phase 1+.
+a 3D-RoPE-fused FlashAttention varlen kernel (forward and backward) and row-indexed K/V reads.
 
 Compilation scope:
   - sm_89 (5880 Ada) + sm_90 (H200) — matches deployed targets.
@@ -123,7 +121,7 @@ ext_modules = [
 setup(
     name=PACKAGE_NAME,
     version="0.1.0.dev0",
-    description="3D-RoPE-fused FlashAttention varlen (Lever B). "
+    description="3D-RoPE-fused FlashAttention varlen. "
                 "Vendored fork of flash_attn 2.8.3.",
     packages=find_packages(),
     ext_modules=ext_modules,

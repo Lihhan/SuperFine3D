@@ -1,9 +1,5 @@
 """MultiScaleGridAttention — fused multi-scale grid attention.
 
-Designed in ``autoresearch/threads/attn_extreme/3_plans/sparse_intergrid_operators.md``;
-pre-registered ``0_expectations/cycle8_o1_fused_multiscale.md``;
-results ``2_conclusions/cycle_8_o1_fused_multiscale.md``.
-
 ONE joint softmax per query token over:
 
   K/V(query in cell c) = [ c's own tokens, full all-to-all ]      (finest scale = GridAttention)
@@ -15,19 +11,16 @@ intra-cell all-to-all, same absolute 3D-RoPE) — it is segment 0 of the
 single fused softmax — and each coarser ring shell adds
 representative-token edges. Every point is a query and is updated every
 layer; only the *neighbour* keys/values are subsampled — to the per-ring
-own-cell-relative budget ``B_o = round(m_o · N)`` (``msga_ring_mult``,
-cyc-37 redesign) — never the query side or the own-cell side.
+own-cell-relative budget ``B_o = round(m_o · N)`` (``msga_ring_mult``)
+— never the query side or the own-cell side.
 
-Operator cost law (cycle-5 NCU; confirmed real-scene cycle-8 §3.5):
-the inter edges are ONE extra FA-varlen launch over all cells with a
-SMALL FIXED per-query-cell K/V budget — never O(num_cells) launches,
-never full-resolution neighbour gather (that was the dead windowed op,
-cycle-3 G3, 8-19x slower).
+Operator cost: the inter edges are ONE extra FA-varlen launch over all
+cells with a SMALL FIXED per-query-cell K/V budget — never O(num_cells)
+launches, never a full-resolution neighbour gather (a windowed gather is
+8-19x slower).
 
-This module is self-contained: it does NOT depend on the (refuted,
-graduated-but-legacy) 2-path / 3-path NSA-style operators. The
-go-forward PNT attention surface is {GridAttention (`grid_sdpa`),
-MultiScaleGridAttention (this)} only.
+This module is self-contained; together with GridAttention (`grid_sdpa`)
+it is the whole attention surface.
 
 The radius-octave cell graph is an OPERATOR INPUT (the network builds
 it — its partition / shift choice is a network concern).
@@ -168,9 +161,9 @@ def build_cell_multiscale_idx(
     Ring ``o`` of a query cell is the disjoint Chebyshev shell of grid
     offsets in ``(2**(o-1), 2**o]`` partition cells. Each query cell draws
     ``samples_per_ring`` offsets from that shell WITHOUT replacement and
-    keeps the ones landing on an occupied same-batch cell. Rationale (user
-    direction 2026-06-11, supersedes the deleted exact radius-search
-    builder): ring tokens are budget-downsampled anyway, so exhaustively
+    keeps the ones landing on an occupied same-batch cell. Rationale
+    (instead of an exact radius search): ring tokens are budget-downsampled
+    anyway, so exhaustively
     enumerating every shell cell was wasted precision — sampling feeds the
     Hamilton budget directly.
 
@@ -277,7 +270,6 @@ def num_active_rings(ring_mult: Sequence[float]) -> int:
     """``o_max + 1`` = number of topology rings to build from a multiplier
     list. ``o_max = max{ o : m_o > 0 }`` (trailing/internal zeros shrink
     the reach); an empty or all-zero list ⇒ ``0`` (pure GridAttention).
-    See ``msga_ring_budget_redesign.md`` §2.4.
     """
     active = [o for o, m in enumerate(ring_mult) if float(m) > 0.0]
     return (max(active) + 1) if active else 0
@@ -305,8 +297,7 @@ def _ring_mult_tensor(ring_mult: Sequence[float],
 def _validate_msga_inputs(q, k, v, coords, prep, multiscale, ring_mult, prep_kv):
     """Fail-loud input-contract check for ``multi_scale_grid_attention``.
 
-    Downstream architectures (goal-5 PNT, goal-6 ablations) call the operator
-    directly, so malformed inputs must raise an actionable ValueError/TypeError
+    Model code calls the operator directly, so malformed inputs must raise an actionable ValueError/TypeError
     here — NOT a cryptic CUDA/index error deep in the gather, and NOT a silent
     wrong result. Pure host-side shape/dtype/contract checks (no device sync
     beyond the cheap shape reads already needed); raises, never asserts.
@@ -380,7 +371,7 @@ def _validate_msga_inputs(q, k, v, coords, prep, multiscale, ring_mult, prep_kv)
         raise ValueError(
             f"multi_scale_grid_attention: nbr_cell ({nbr_cell.numel()}) and nbr_octave "
             f"({nbr_octave.numel()}) must have equal length (one octave per edge)")
-    # prep_kv (cyc-28 corruption probe): shared cell boundaries so FLOPs match.
+    # prep_kv (separate K/V partition): shared cell boundaries so FLOPs match.
     if prep_kv is not None and prep_kv is not prep:
         if prep_kv.cu_seqlens.shape != prep.cu_seqlens.shape:
             raise ValueError(
@@ -426,7 +417,7 @@ def _ring_budget_entry_reps(
     device: torch.device,
     ring_mult_t: torch.Tensor,  # [num_octaves] float32 — per-ring multipliers
 ) -> torch.Tensor:              # [E] int64
-    """MSGA ring-budget inter-token allocation (cyc-37 redesign).
+    """MSGA ring-budget inter-token allocation.
 
     Ring ``o`` of query cell ``c`` (own size ``N_c``) gets a per-ring TOTAL
     budget ``B_{c,o} = round(m_o · N_c)`` (own-cell-relative ⇒
@@ -436,7 +427,7 @@ def _ring_budget_entry_reps(
     neighbour cell's size). Hamilton preserves the per-ring total exactly:
     independent per-edge ``round()`` would silently starve a ring whose
     neighbour-cell count exceeds ``B_{c,o}`` (the rings carrying the
-    long-range context — spec §2.3/§4.3; cyc-37 review G-budget). A pure
+    long-range context). A pure
     deterministic function of (graph, cell sizes, ring_mult); op and oracle
     compute it identically.
     """
@@ -465,13 +456,13 @@ def _ring_budget_entry_reps(
 
 def _det_kv_bwd_enabled() -> bool:
     """Env gate for the deterministic fused-KV gather backward
-    (``PNT_MSGA_DET_KV_BWD``). Default ON ("1"): it replaces autograd's
+    (``MSGA_DET_KV_BWD``). Default ON ("1"): it replaces autograd's
     nondeterministic atomic ``index_add_`` scatter with an ordered,
     atomic-free reduction — determinism is a strict improvement, and the
     values differ only by summation order, which the atomic path didn't
     even keep stable run-to-run. "0" restores the plain ``index_select``
     autograd path bit-exactly."""
-    return os.environ.get("PNT_MSGA_DET_KV_BWD", "1") == "1"
+    return os.environ.get("MSGA_DET_KV_BWD", "1") == "1"
 
 
 def _det_gather_structure(
@@ -525,14 +516,14 @@ def _det_gather_structure(
     return dst_by_rank, src_by_rank, rank_bounds
 
 
-@custom_op("pnt_msga::gather_fused_kv", mutates_args=())
+@custom_op("msga::gather_fused_kv", mutates_args=())
 def _gather_fused_kv(
     k_rot: torch.Tensor, v_s: torch.Tensor, gather: torch.Tensor,
     own_dst: Optional[torch.Tensor], dst_by_rank: Optional[torch.Tensor],
     src_by_rank: Optional[torch.Tensor], rank_bounds: Optional[List[int]],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Fused-KV gather (``k/v.index_select(0, gather)``) with a DETERMINISTIC
-    structure-exploiting backward (gate: ``PNT_MSGA_DET_KV_BWD``, default on).
+    structure-exploiting backward (gate: ``MSGA_DET_KV_BWD``, default on).
 
     torch.library.custom_op (not autograd.Function) so it traces under
     torch.compile as a registered opaque leaf; register_autograd below carries
@@ -540,8 +531,8 @@ def _gather_fused_kv(
     byte-for-byte unchanged — only the API wrapper differs).
 
     autograd's index_select backward is ``zeros.index_add_(0, gather, grad)``
-    — an atomic, nondeterministic-order scatter (measured 82.3 ms/iter at
-    waymo scale, the #1 single cost). The fused layout has structure the
+    — an atomic, nondeterministic-order scatter (the largest single cost at
+    large scene sizes). The fused layout has structure the
     scatter ignores:
 
       * own segment — every source row appears EXACTLY once, at
@@ -658,7 +649,7 @@ def _build_fused_kv(
     materialize: bool = True,                 # False ⇒ skip the K/V
                                               # index_selects; return the
                                               # int32 gather index instead
-                                              # (PNT_MSGA_INDEXED_KV path)
+                                              # (MSGA_INDEXED_KV path)
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int, Optional[torch.Tensor]]:
     """Per query cell c: fused K/V = [ own k_rot[cu[c]:cu[c+1]] ] ⊕
     [ for each edge e of c: ``entry_reps[e]`` tokens **strided over the
@@ -674,8 +665,8 @@ def _build_fused_kv(
     permutation — NOT a spatial ordering. So the subsample is an unbiased
     *count*-uniform draw of the cell's points, not a spatially-stratified
     (Morton/FPS) one. (A spatially-principled representative selection is a
-    deliberate-design question owned by Goal-5; it would change outputs and
-    is gated on a quality A/B, not an operator refactor.)
+    modelling choice; it would change outputs, so it is not an operator
+    refactor.)
 
     Vectorised; cross-cell overlap of a shared neighbour is realised by
     gather-duplication. Returns int32 ``fused_cu``.
@@ -687,10 +678,10 @@ def _build_fused_kv(
     (byte-identical to the fused path's neighbour segment), only the
     destination layout drops the per-cell own prefix.
 
-    ``materialize=False`` (indexed fused-KV, ``PNT_MSGA_INDEXED_KV=1``):
+    ``materialize=False`` (indexed fused-KV, ``MSGA_INDEXED_KV=1``):
     builds the SAME gather index but SKIPS the two
     ``index_select``s — returns ``(gather_int32, None, fused_cu, max_k,
-    None)``; the FA-3 fork's ``kv_row_indices`` kernel param materializes
+    None)``; the FlashAttention fork's ``kv_row_indices`` kernel param materializes
     the rows inside the attention gmem loads instead. Byte-identical
     behaviour to before when ``materialize=True`` (the default).
     """
@@ -791,7 +782,7 @@ def _build_fused_kv(
         return gather.to(torch.int32), None, fused_cu.to(torch.int32), max_k, None
 
     if det_bwd:
-        # Deterministic structure-exploiting backward (PNT_MSGA_DET_KV_BWD,
+        # Deterministic structure-exploiting backward (MSGA_DET_KV_BWD,
         # default on): forward is the SAME index_select bit-exactly; only
         # the backward changes (atomic scatter → permutation gather +
         # ordered occurrence-rank segment-sum). See _GatherFusedKV.
@@ -840,13 +831,13 @@ def _build_nbr_only_kv(
 def _sdpa_varlen_block_diagonal(q, k, v, cu_q, cu_k, scale):
     """Masked block-diagonal SDPA equivalent of the varlen flash launch.
 
-    Decisive-test fallback for the cyc-35 fused-KV corruption forensic
-    (forensic wf_b8fde84a). Mathematically equivalent to
+    Diagnostic fallback for checking the fused-KV flash launch.
+    Mathematically equivalent to
     ``flash_attn_varlen_func(q, k, v, cu_q, cu_k, ...)`` with MISMATCHED
     cu (cu_q == own-cell lengths, cu_k == own+nbr lengths): per query cell
     c, attends q[cu_q[c]:cu_q[c+1]] over k/v[cu_k[c]:cu_k[c+1]] with one
     independent softmax (no cross-cell leakage). Same dtype as ``q`` (bf16
-    on the cluster path); accumulates the per-cell matmuls in fp32 for
+    in training); accumulates the per-cell matmuls in fp32 for
     numerical headroom, then casts the output back to q.dtype. Loops over
     cells in Python (num_cells is O(thousands), each cell is a tiny GEMM) —
     this is a diagnostic kernel, not the perf path.
@@ -900,15 +891,11 @@ _INDEXED_KV_AUTO_CACHE: dict = {}
 def _indexed_kv_auto_decision(head_dim: int, cc: tuple, wheel_ok: bool) -> bool:
     """Pure decision table for indexed-KV 'auto' resolution (unit-testable).
 
-    Stage-B verdict (2026-06-12, H200 cell 310253119, 3_plans/
-    msga_indexed_kv.md §7): on sm_90 with the native fa3 wheel the indexed
-    path is fwd-BITWISE vs materialized-through-same-kernel and wins
-    fwd+bwd −21–35% with −5–10 GB peak at ~1M tokens — adopt by default.
-    sm_89 adopted 2026-06-12 (§11 Ada bench, arms I2-vs-A2 at matched k:
-    fwd+bwd −36/−41/−36% scannet/waymo/scannet3oct, peak −0.13/−0.76 GB;
-    CI2 reconfirms prerotate over fused rotation on fa2) — the indexed
-    launch rides the fa2 fork there via backend-auto. sm_80 stays out: the
-    fork wheels ship sm_89+sm_90 cubins only, and the case is unmeasured.
+    On sm_90 with an fa3 wheel the indexed path is fwd-BITWISE vs
+    materialized-through-same-kernel and was measured at fwd+bwd −21–35%
+    with −5–10 GB peak at ~1M tokens; on sm_89 (fa2 fork) at fwd+bwd
+    −36–41% — so it is the default on both. sm_80 stays out: the fork
+    wheels ship sm_89+sm_90 cubins only, and the case is unmeasured.
     ``wheel_ok`` must certify the BACKEND-MATCHED wheel (fa3 on sm_90, fa2
     on sm_89 — see ``_indexed_kv_auto``). head_dim == 64 exactly: the
     measured case on both arches AND the backend-auto agreement point;
@@ -932,13 +919,13 @@ def _frag_route_to_fa2(mean_q: float) -> bool:
     fa3-indexed rides the PagedKVNonTMA pipeline (no TMA — traded for
     no-materialization) at a 192 tile, so on tiny-cell workloads its
     tile-quantization padding tax dominates and fa2@64-indexed is faster at
-    FLAT memory (H200 cell 310808864: nuScenes fa3 +102% fwd / +21% fb,
-    waymo +11% / +5%; fa3 wins only dense indoor scannet ~2-7%). The
-    crossover lands on the existing mean-q small-tile threshold. fa2's
+    flat memory (fa3 is up to ~2x slower on sparse scenes and only wins by
+    ~2-7% on dense ones). The crossover lands on the existing mean-q
+    small-tile threshold. fa2's
     own kernel then auto-picks the 64 tile (FA3D_FA2_FWD_TILE auto-rule).
-    PNT_MSGA_FRAG_ROUTE=0 reverts to fa3-always at sm_90/hd64 (e.g. to A/B
-    or if a future fa3 indexed-TMA path changes the economics)."""
-    return (os.environ.get("PNT_MSGA_FRAG_ROUTE", "1") != "0"
+    MSGA_FRAG_ROUTE=0 reverts to fa3-always at sm_90/hd64 (e.g. for
+    benchmarking or if a future fa3 indexed-TMA path changes the economics)."""
+    return (os.environ.get("MSGA_FRAG_ROUTE", "1") != "0"
             and mean_q <= _FRAG_MEANQ_THRESHOLD)
 
 
@@ -965,32 +952,32 @@ def _fa_varlen_attention(q, k, v, cu_q, cu_k, max_q, max_k, scale,
                          fa_backend="auto"):
     """Single flash_attn varlen launch (inlined — no NSA-module dep).
 
-    PNT_MSGA_SDPA_FALLBACK=1 swaps ONLY this launch for a masked
-    block-diagonal SDPA over the SAME q/k/v/cu_q/cu_k (decisive cyc-35
-    corruption test — same trained weights, same architecture, same dtype;
-    only the attention kernel changes). Default ('0') returns the original
+    MSGA_SDPA_FALLBACK=1 swaps ONLY this launch for a masked
+    block-diagonal SDPA over the SAME q/k/v/cu_q/cu_k (a diagnostic: same
+    weights, architecture and dtype; only the attention kernel changes). Default ('0') returns the original
     flash call BIT-IDENTICALLY (early return before any new code touches
     the inputs).
 
-    ``fa_backend='fa3'`` (or env ``PNT_MSGA_FA_BACKEND=fa3``, which
-    overrides the kwarg) routes this launch to the FA-3 fork's unpacked
+    ``fa_backend='fa3'`` (or env ``MSGA_FA_BACKEND=fa3``, which
+    overrides the kwarg) routes this launch to an FA-3 fused-RoPE kernel's unpacked
     mismatched-cu entry (``flash_attn_3d_rope_fa3_varlen_func``,
     pass-through — q/k arrive pre-rotated, same math) — sm_90 only,
-    head_dim>=64 native. 'auto'/'fa2' keep the stock flash_attn launch
-    BIT-IDENTICALLY (fa3 is opt-in until the H200 parity cell clears it;
-    a different kernel is not bit-exact vs FA-2 even at identical math).
+    head_dim>=64 native; that kernel (``flash_attn_3d_rope``) is not
+    included in this release. 'auto'/'fa2' keep the stock flash_attn launch
+    BIT-IDENTICALLY (a different kernel is not bit-exact vs FA-2 even at
+    identical math).
     """
     cu_q = cu_q.cuda() if cu_q.is_cpu else cu_q
     cu_k = cu_k.cuda() if cu_k.is_cpu else cu_k
-    if os.environ.get("PNT_MSGA_SDPA_FALLBACK", "0") == "1":
+    if os.environ.get("MSGA_SDPA_FALLBACK", "0") == "1":
         return _sdpa_varlen_block_diagonal(q, k, v, cu_q, cu_k, scale)
-    fa_backend = os.environ.get("PNT_MSGA_FA_BACKEND", fa_backend)
+    fa_backend = os.environ.get("MSGA_FA_BACKEND", fa_backend)
     if fa_backend == "auto" and _fa3_auto(q.shape[-1], q.device):
-        # cyc-42 variant-matrix verdict (2026-06-11): native-sm_90a FA3
-        # passthrough is parity-green and never loses vs stock FA2 (waymo-
-        # scale fwd+bwd −13.4%; Hopper bwd kernel) — so 'auto' resolves to
-        # fa3 at head_dim>=64 on sm_90 with the wheel importable. Explicit
-        # fa_backend='fa2' (or env PNT_MSGA_FA_BACKEND=fa2) forces stock.
+        # Native-sm_90a FA3 passthrough matches stock FA2 numerically and is
+        # never slower (fwd+bwd −13% at large scale; Hopper bwd kernel) — so
+        # 'auto' resolves to fa3 at head_dim>=64 on sm_90 with the wheel
+        # importable. Explicit
+        # fa_backend='fa2' (or env MSGA_FA_BACKEND=fa2) forces stock.
         fa_backend = "fa3"
     if fa_backend == "fa3":
         from .flash_attn_3d_rope import flash_attn_3d_rope_fa3_varlen_func
@@ -1009,13 +996,13 @@ def _pad_head(t: torch.Tensor, pad: int) -> torch.Tensor:
     return torch.nn.functional.pad(t, [0, pad]) if pad else t
 
 
-@custom_op("pnt_msga::lse_merged_attention", mutates_args=())
+@custom_op("msga::lse_merged_attention", mutates_args=())
 def _lse_merged_attention_op(
     q: torch.Tensor, k_own: torch.Tensor, v_own: torch.Tensor,
     k_nbr: torch.Tensor, v_nbr: torch.Tensor, cu: torch.Tensor,
     nbr_cu: torch.Tensor, max_q: int, max_nbr: int, scale: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """LSE-merge dual-launch KV composition (``PNT_MSGA_KV_COMPOSE=merged``).
+    """LSE-merge dual-launch KV composition (``MSGA_KV_COMPOSE=merged``).
 
     torch.library.custom_op (not autograd.Function) so it traces under
     torch.compile as a registered opaque leaf; register_autograd below carries
@@ -1190,7 +1177,7 @@ def _lse_merged_attention(q_rot, k_rot, v_s, k_nbr, v_nbr, cu, nbr_cu,
 #   * the function does host-side backend/env dispatch (`os.environ`,
 #     `__import__(wheel_name)` arch probing) that MUST run eager.
 # The gradient-bearing inner helpers (gather + LSE-merge) ARE now compile-safe
-# `custom_op`s (`pnt_msga::gather_fused_kv`, `pnt_msga::lse_merged_attention`,
+# `custom_op`s (`msga::gather_fused_kv`, `msga::lse_merged_attention`,
 # register_autograd + register_fake) — so they trace as registered leaves
 # wherever the surrounding region IS compiled. But the attention call itself
 # (`flash_attn`) is opaque CUDA — Dynamo graph-breaks there regardless. One
@@ -1199,7 +1186,7 @@ def _lse_merged_attention(q_rot, k_rot, v_s, k_nbr, v_nbr, cu, nbr_cu,
 # their own graph; only fusion ACROSS the attention is blocked — inherent, you
 # never fuse a LayerNorm into a flash kernel). Forcing this open would inject an
 # unbacked SymInt into the consumer (a break with NO fusion gain) or require
-# extra compute — both ruled out. Cycle 26 Phase B.
+# extra compute — both ruled out.
 @torch.compiler.disable
 def multi_scale_grid_attention(
     q: torch.Tensor,                       # [N, H, E]
@@ -1218,12 +1205,12 @@ def multi_scale_grid_attention(
     use_rotary_tables: bool = False,
     fa_backend: Literal["auto", "fa2", "fa3"] = "auto",
     enable_telemetry: bool = True,
-    # cyc-28 corrupt-attention probe: when prep_kv is provided, gather K and V
-    # via prep_kv.perm instead of prep.perm (Q + coords-for-Q still use prep).
+    # Separate K/V partition: when prep_kv is provided, gather K and V via
+    # prep_kv.perm instead of prep.perm (Q + coords-for-Q still use prep).
     # prep_kv.cu_seqlens MUST equal prep.cu_seqlens (cell boundaries shared so
-    # FLOPs are byte-identical to the un-corrupted forward). Output scatter
-    # uses prep.inv_perm (residual stream lands at the right tokens). Default
-    # None preserves pre-cyc-28 behaviour bit-exact.
+    # FLOPs are byte-identical to the shared-partition forward). Output
+    # scatter uses prep.inv_perm (residual stream lands at the right tokens).
+    # Default None = shared partition.
     prep_kv: Optional[GridAttentionPrep] = None,
 ) -> torch.Tensor:                          # [N, H, E] in original order
     """Fused multi-scale grid attention.
@@ -1236,8 +1223,7 @@ def multi_scale_grid_attention(
     restores fp32 — the ``grid_sdpa`` convention). Param-free; every
     point is a query and is updated.
     """
-    # ── Input contract (fail loudly; downstream goal-5/goal-6 architectures
-    # call this directly). Raise ValueError/TypeError with actionable messages
+    # ── Input contract (fail loudly; model code calls this directly). Raise ValueError/TypeError with actionable messages
     # rather than bare asserts (which `python -O` strips and which give no
     # context deep inside the gather/flash kernels). ──
     _validate_msga_inputs(q, k, v, coords, prep, multiscale, ring_mult, prep_kv)
@@ -1245,7 +1231,7 @@ def multi_scale_grid_attention(
     num_cells = int(prep.cu_seqlens.numel() - 1)
     nbr_cell, nbr_octave, nbr_cu = multiscale
 
-    # cyc-28: when prep_kv given, K/V (and their RoPE coords) gather through a
+    # When prep_kv is given, K/V (and their RoPE coords) gather through a
     # different perm than Q's. cu_seqlens must match so cell sizes (and FLOPs)
     # are byte-identical.
     if prep_kv is None:
@@ -1255,33 +1241,18 @@ def multi_scale_grid_attention(
         # Two degenerate cases collapse to pure GridAttention (own-cell
         # all-to-all), returned bit-identically:
         #   - num_cells<=1: no neighbour cells exist.
-        #   - ring_mult empty / all-zero (num_active_rings==0): the spec's
-        #     GridAttention degenerate case (cyc-37 §2.4) — guards the op
+        #   - ring_mult empty / all-zero (num_active_rings==0): the
+        #     GridAttention degenerate case — guards the op
         #     contract for direct callers (the model routes empty mult to the
         #     GridAttention module, never here).
-        # cyc-28 note: with only ONE cell, prep_kv-shuffle gives all KV tokens
-        # to that single cell anyway, which is what grid_sdpa already does.
-        # The within-cell randomization of which Q sees which K is the only
-        # remaining corruption signal at this scale; achieved by feeding
-        # KV-permuted features into grid_sdpa via a synthetic prep_kv path is
-        # complex and not worth it (single-cell is the degenerate case).
-        # Fall through to bit-identical grid_sdpa; corruption is a no-op here.
+        # With only ONE cell, a separate prep_kv gives all KV tokens to that
+        # cell anyway, which is what grid_sdpa already does.
         #
-        # cyc-35 FIX (2026-06-04): FORCE use_fused_rope=False on this degenerate
-        # single-cell path. The fused-RoPE path routes to the FA3-RoPE wheel
-        # (fa2+coords raises NotImplementedError), whose **sm_90 (Hopper)
-        # mainloop returns wrong logits for the single-segment varlen shape**
-        # this path produces — exercised ONLY on the cluster (local Ada uses the
-        # wheel's sm_80 mainloop, which is correct). Small TTA test fragments are
-        # the only inputs that hit num_cells<=1 (large scenes / train / whole-
-        # scene val never do), so the corruption surfaced only in cluster TTA-
-        # test on small scenes (ScanNet test 0.61 vs val 0.745). The Triton-
-        # prerotate + stock-flash path (use_fused_rope=False) is sm_90-correct.
-        # CONFIRMED by job 306925216: same h1 model_best, single variable =
-        # use_fused_rope — arm A (True/FA3 wheel) 0.6107 vs arm B (False) 0.7614
-        # (== race-free local Ada TTA-test 0.7613 to 4 decimals). Single-cell
-        # fragments are tiny, so forcing the unfused path costs ~nothing.
-        # Root fix (FA3-wheel sm_90 mainloop) tracked as a needs-human gap.
+        # use_fused_rope is forced to False here: the FA-3 fused-RoPE kernel's
+        # sm_90 (Hopper) mainloop returns wrong logits for the single-segment
+        # varlen shape this path produces, while the Triton-prerotate +
+        # stock-flash path is correct on every arch. Single-cell inputs are
+        # tiny, so forcing the unfused path costs ~nothing.
         return grid_sdpa(
             q, k, v, coords, [prep], scale, aggregate="mean",
             chunk_dim=chunk_dim, rope_base=rope_base, coord_scale=coord_scale,
@@ -1295,9 +1266,9 @@ def multi_scale_grid_attention(
     E = q.size(2)
     cdv = chunk_dim if chunk_dim is not None else compute_chunk_dim_per_axis(E)
 
-    # Gather-on-load (PNT_MSGA_GATHER_ON_LOAD, default ON since 2026-06-14 —
-    # H200 smoke 311239920: byte-exact fwd vs OFF + speedup on sm_90; set =0 to
-    # disable, which is bit-for-bit the pre-fusion path). When ON and the
+    # Gather-on-load (MSGA_GATHER_ON_LOAD, default ON: byte-exact fwd vs OFF
+    # and faster on sm_90; set =0 to disable, which is bit-for-bit the
+    # unfused path). When ON and the
     # production default prerotate path is
     # taken (prep_kv is prep, NOT combined-fused), the q/k feature gather and
     # the coords gather are FOLDED INTO the prerotate Triton kernel
@@ -1305,8 +1276,8 @@ def multi_scale_grid_attention(
     # their HBM round-trips. The decision also needs `combined_fused` (computed
     # below), so the final gate is taken at the prerotate block; this flag is
     # the opt-in switch. Opt-in + trivially revertible, mirroring
-    # PNT_MSGA_INDEXED_KV / PNT_MSGA_FRAG_ROUTE.
-    _gather_on_load_env = os.environ.get("PNT_MSGA_GATHER_ON_LOAD", "1") == "1"
+    # MSGA_INDEXED_KV / MSGA_FRAG_ROUTE.
+    _gather_on_load_env = os.environ.get("MSGA_GATHER_ON_LOAD", "1") == "1"
     # v_s (sorted V) is needed by every downstream compose path (merged /
     # indexed-#1 / materialized / fa3-fused-materialized) EXCEPT the V-gather-on-
     # load (#2) path, which reads RAW V through a perm-composed kv_row_indices —
@@ -1316,22 +1287,21 @@ def multi_scale_grid_attention(
     # (NOT reached on the production default), so they too are deferred and
     # skipped when gather-on-load actually fires (see the prerotate block).
     # One absolute-prerotate frame each for Q-side and KV-side so the single
-    # joint softmax is positionally coherent within its own (corrupted or
-    # not) gather.
+    # joint softmax is positionally coherent within its own gather.
     # FA-3 fused-RoPE main path (sm_90, opt-in): skip the Triton prerotate
     # entirely — raw q_s/k_s go to the kernel, which rotates Q from coords_s
     # and K from the GATHERED fused-KV coords (coords_3d_k), max-channels
     # chunk split by default. Requires the shared-frame case (prep_kv is
-    # prep); the cyc-28 corruption probe keeps the prerotate path.
-    fa_backend_eff = os.environ.get("PNT_MSGA_FA_BACKEND", fa_backend)
+    # prep); a separate K/V partition keeps the prerotate path.
+    fa_backend_eff = os.environ.get("MSGA_FA_BACKEND", fa_backend)
     # KV composition: "fused" (default, byte-identical legacy path — ONE
     # varlen launch over the materialised [own ⊕ nbr] gather) vs "merged"
     # (dual-launch + exact LSE merge; PREROTATE path only — the fa3
     # fused-RoPE branch below keeps the fused composition).
-    kv_compose = os.environ.get("PNT_MSGA_KV_COMPOSE", "fused")
+    kv_compose = os.environ.get("MSGA_KV_COMPOSE", "fused")
     if kv_compose not in ("fused", "merged"):
         raise ValueError(
-            f"multi_scale_grid_attention: PNT_MSGA_KV_COMPOSE must be "
+            f"multi_scale_grid_attention: MSGA_KV_COMPOSE must be "
             f"'fused' or 'merged', got {kv_compose!r}")
 
     # MSGA indexed fused-KV decision (hoisted above BOTH the fa3
@@ -1341,32 +1311,31 @@ def multi_scale_grid_attention(
     # Skip the k_fused/v_fused HBM materialization — the fork's
     # kv_row_indices kernel param reads K/V rows straight from the source
     # buffers through the SAME gather index. Shared-frame only
-    # (prep_kv is prep — the cyc-28 corruption probe keeps the prerotate
+    # (prep_kv is prep — a separate K/V partition keeps the prerotate
     # path) and fused-compose only (the merged dual-launch keeps its
     # prerotate+materialized form and takes precedence, as before).
-    # Default AUTO since the Stage-B verdict (cell 310253119; decision table
-    # in _indexed_kv_auto_decision): on sm_90 + fa3 wheel indexed wins
-    # outright; sm_8x keeps materialized. The auto path defers to an
-    # explicit fa2 escape (kwarg or PNT_MSGA_FA_BACKEND=fa2) and to the
-    # PNT_MSGA_SDPA_FALLBACK diagnostic, and excludes GENUINELY-fused calls
-    # (fused_eff below — fused rotation was validated-correct but rejected
-    # for production by the §9 bench, +46–95% fb). dk/dv grads run at
+    # Default AUTO (decision table in _indexed_kv_auto_decision): on sm_90 +
+    # fa3 wheel indexed wins outright; sm_8x keeps materialized. The auto path defers to an
+    # explicit fa2 escape (kwarg or MSGA_FA_BACKEND=fa2) and to the
+    # MSGA_SDPA_FALLBACK diagnostic, and excludes GENUINELY-fused calls
+    # (fused_eff below — fused rotation is correct but +46–95% slower in
+    # fwd+bwd at indexed loads). dk/dv grads run at
     # dq-equivalent atomic determinism under indexed (out stays bitwise vs
-    # materialized); PNT_MSGA_INDEXED_KV=0 forces materialized (+det-kv
+    # materialized); MSGA_INDEXED_KV=0 forces materialized (+det-kv
     # default), =1 forces indexed (any arch).
     #
     # Backend routing: the indexed launch rides the backend the call
     # RESOLVES to — explicit kwarg/env wins; 'auto' resolves fa3 exactly
     # when the fa3 flip applies (_fa3_auto: sm_90 + hd>=64 + wheel), else
     # fa2 (the production backend below head_dim 64). Under the EXPLICIT
-    # path (PNT_MSGA_INDEXED_KV=1) BOTH backends allow prerotate-indexed
+    # path (MSGA_INDEXED_KV=1) BOTH backends allow prerotate-indexed
     # AND fused-indexed (the combined indexed×fused mode — kernel rotates
     # Q from coords_s, K from the gathered coords_fused; rows load through
     # the index).
-    _idx_env = os.environ.get("PNT_MSGA_INDEXED_KV", "auto")
+    _idx_env = os.environ.get("MSGA_INDEXED_KV", "auto")
     # Backend for the indexed launch. Explicit kwarg/env wins. AUTO:
     # fa3 at sm_90/hd64+wheel EXCEPT on fragmented workloads, where
-    # fa2@64-indexed is faster at flat memory (cell 310808864) — route by
+    # fa2@64-indexed is faster at flat memory — route by
     # mean cell occupancy (N / num_cells), the small-tile signal. Below
     # sm_90/hd64 -> fa2. (Changes only WHICH backend the indexed launch
     # uses; `indexed_kv` below still gates on fa_backend_eff, unchanged.)
@@ -1377,22 +1346,20 @@ def multi_scale_grid_attention(
         _idx_backend = "fa2" if _frag_route_to_fa2(_mean_q) else "fa3"
     else:
         _idx_backend = "fa2"
-    # use_fused_rope arrives from the production model blocks as a legacy
-    # speed HINT ("no-op under MSGA; speeds grid_sdpa" — pnt.py) with
-    # fa_backend left on 'auto'. It denotes a GENUINE fused-rotation
-    # request only when paired with an EXPLICIT backend (kwarg/env
-    # fa2|fa3): the §9 verdict rejected fused rotation for production
-    # (+46–95% fb vs prerotate at indexed loads), so the hint must neither
-    # veto the indexed AUTO path nor trigger fused rotation by itself.
-    # Under 'auto' the flag stays inert for MSGA — its historical contract
-    # — and production lands on prerotate-indexed (arm I).
+    # use_fused_rope may arrive from model blocks as a speed HINT for
+    # grid_sdpa with fa_backend left on 'auto'. It denotes a GENUINE
+    # fused-rotation request only when paired with an EXPLICIT backend
+    # (kwarg/env fa2|fa3): fused rotation is +46–95% slower in fwd+bwd than
+    # prerotate at indexed loads, so the hint must neither veto the indexed
+    # AUTO path nor trigger fused rotation by itself. Under 'auto' the flag
+    # stays inert for MSGA and the call lands on prerotate-indexed.
     fused_eff = use_fused_rope and fa_backend_eff in ("fa2", "fa3")
     indexed_kv = (
         (_idx_env == "1"
          or (_idx_env != "0"
              and not fused_eff
              and fa_backend_eff != "fa2"
-             and os.environ.get("PNT_MSGA_SDPA_FALLBACK", "0") != "1"
+             and os.environ.get("MSGA_SDPA_FALLBACK", "0") != "1"
              and _indexed_kv_auto(q.shape[-1], device)))
         and kv_compose == "fused"
         and prep_kv is prep)
@@ -1413,9 +1380,8 @@ def multi_scale_grid_attention(
         q_s = permute_rows(q, prep.perm, prep.inv_perm)
         k_s = permute_rows(k, prep_kv.perm, prep_kv.inv_perm)
 
-    # V-gather-on-load (#2, PNT_MSGA_V_GATHER_ON_LOAD, default ON since 2026-06-15,
-    # H200-validated job 311451065: byte-exact fwd on the fa3-indexed path +
-    # +3.3–6.1% MSGA-isolated). On the indexed-KV path, eliminate V's per-block
+    # V-gather-on-load (#2, MSGA_V_GATHER_ON_LOAD, default ON: byte-exact fwd
+    # on the fa3-indexed path, 3–6% faster). On the indexed-KV path, eliminate V's per-block
     # gather by reading RAW V through a perm-composed kv_row_indices. The fork
     # addresses K and V via ONE SHARED index, so reading raw V forces reading K
     # from the UNSORTED buffer too: Q stays gathered+rotated (sorted, read
@@ -1427,7 +1393,7 @@ def multi_scale_grid_attention(
     # auto-off). Forward is byte-exact (relabelled index over the same KV set in
     # the same per-cell order); dk/dv land at the indexed path's existing
     # atomic-determinism floor. =0 disables = the #1 path bit-for-bit.
-    _v_gather_on_load_env = os.environ.get("PNT_MSGA_V_GATHER_ON_LOAD", "1") == "1"
+    _v_gather_on_load_env = os.environ.get("MSGA_V_GATHER_ON_LOAD", "1") == "1"
     v_gather_on_load = (_v_gather_on_load_env and gather_on_load
                         and indexed_kv and not combined_fused)
     # Deferred V materialization (see the flag-read comment above): raw V on the
@@ -1485,7 +1451,7 @@ def multi_scale_grid_attention(
                 q, coords, prep.perm, prep.inv_perm, cdv, rope_base, coord_scale)
             k_rot = prerotate_3d_rope(k, coords, cdv, rope_base, coord_scale)
         elif gather_on_load:
-            # Gather-on-load (PNT_MSGA_GATHER_ON_LOAD=1): fold the q/k feature
+            # Gather-on-load (MSGA_GATHER_ON_LOAD=1): fold the q/k feature
             # gather AND the coords gather INTO the prerotate kernel — no
             # separate q_s/k_s/coords_s index_select launches. perm_q == perm_k
             # == prep.perm here (prep_kv is prep). Output is byte-identical to
@@ -1506,7 +1472,7 @@ def multi_scale_grid_attention(
                 q_rot, k_rot = prerotate_3d_rope_qk(
                     q_s, k_s, coords_s, cdv, rope_base, coord_scale)
     else:
-        # cyc-28 corruption probe: Q and K gather through different perms ⇒
+        # Separate K/V partition: Q and K gather through different perms ⇒
         # different coordinate frames ⇒ MUST rotate separately (the fused QK
         # path assumes one shared frame and would be wrong here).
         coords_s_q = coords.index_select(0, prep.perm)
@@ -1608,13 +1574,13 @@ def multi_scale_grid_attention(
                         if combined_fused else None)
         if _idx_backend == "fa2":
             # fa2 indexed lane (hd<64 production backend; explicit
-            # PNT_MSGA_INDEXED_KV=1 only).
+            # MSGA_INDEXED_KV=1 only).
             from .flash_attn_3d_rope import flash_attn_3d_rope_fa2_varlen_func
             _idx_func = flash_attn_3d_rope_fa2_varlen_func
         else:
             # fa3 indexed lane (auto on sm_90+hd64 for prerotate; combined
-            # is explicit PNT_MSGA_INDEXED_KV=1 only until the H200 cell
-            # validates — see the hoisted decision comment).
+            # is explicit MSGA_INDEXED_KV=1 only — see the hoisted decision
+            # comment).
             from .flash_attn_3d_rope import flash_attn_3d_rope_fa3_varlen_func
             _idx_func = flash_attn_3d_rope_fa3_varlen_func
         out_s = _idx_func(

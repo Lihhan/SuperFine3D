@@ -533,14 +533,14 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
                const float softcap,
                const bool return_softmax,
                std::optional<at::Generator> gen_,
-               // Lever B (3D-RoPE training fusion). Two variants:
-               //   (a) Table variant — pass `rotary_cos_` / `rotary_sin_`
-               //       (built externally via build_3d_rope_tables.py).
+               // 3D-RoPE fusion. Two variants:
+               //   (a) Table variant — pass precomputed `rotary_cos_` /
+               //       `rotary_sin_` tables.
                //   (b) Inline variant — pass `coords_3d_` (fp32 [N, 3]),
                //       `chunk_dim_3d`, `rope_base_3d`, `coord_scale_3d`.
                //       Kernel computes cos/sin in registers per attention
-               //       block (saves gmem traffic of the cos/sin tables;
-               //       cycle 5p Lever C bandwidth-bound critique).
+               //       block (saves the gmem traffic of the cos/sin tables,
+               //       which dominates at small rotary_dim).
                // Pass at most one variant; both None → no-op pass-through.
                std::optional<const at::Tensor> &rotary_cos_,
                std::optional<const at::Tensor> &rotary_sin_,
@@ -549,8 +549,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
                int64_t chunk_dim_3d,
                double rope_base_3d,
                double coord_scale_3d,
-               // MSGA combined indexed×fused (schema tail, mirrors the fa3
-               // fork): optional K-side coords fp32 [total_k, 3] for the
+               // MSGA combined indexed×fused (schema tail): optional K-side coords fp32 [total_k, 3] for the
                // unpacked mismatched-cu shape (inline variant only; falls
                // back to coords_3d_ when absent), and optional [total_k]
                // int32 row indices CSR'd by cu_seqlens_k. With
@@ -790,7 +789,7 @@ mha_varlen_fwd(at::Tensor &q,  // total_q x num_heads x head_size, total_q := \s
 
     set_params_alibi(params, alibi_slopes_, batch_size, num_heads);
 
-    // Lever B (3D-RoPE training fusion in varlen_fwd): pack into params.
+    // 3D-RoPE fusion in varlen_fwd: pack into params.
     // Two variants — table-based (rotary_cos/sin) or inline-from-coords
     // (coords_3d). Mutually exclusive; both None = no rotary.
     TORCH_CHECK(!(rotary_cos_.has_value() && coords_3d_.has_value()),
@@ -1131,7 +1130,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
                const bool deterministic,
                std::optional<at::Generator> gen_,
                std::optional<at::Tensor> &rng_state,
-               // Lever B (3D-RoPE training fusion in bwd): rotary plumbing
+               // 3D-RoPE fusion in bwd: rotary plumbing
                // mirrors mha_varlen_fwd. Pass the same rotary_cos/sin (table)
                // OR coords_3d (inline) used in fwd. The bwd kernel rotates
                // Q,K in smem before the SdP gemm and inverse-rotates dQ,dK
@@ -1149,8 +1148,8 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
                // kv_row_indices: k/v are SOURCE buffers [N_src, h_k, d];
                // dk/dv must be CALLER-ZEROED fp32 SOURCE-shaped accumulators
                // the epilogue atomicAdd-scatters into (downcast after the
-               // call). UNLIKE the fa3 fork, indexed+in-kernel-3D-RoPE is
-               // SUPPORTED here: FA-2's dK inverse rotation runs on the
+               // call). Indexed + in-kernel 3D-RoPE is supported: FA-2's dK
+               // inverse rotation runs on the
                // register accumulator BEFORE the store/scatter, so the
                // combined mode needs no epilogue restructuring.
                std::optional<const at::Tensor> &coords_3d_k_,
@@ -1368,7 +1367,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
     params.dq_accum_split_stride = !deterministic ? 0 : dq_accum.stride(0);
     params.total_q = total_q;
 
-    // Lever B: pack rotary into params. Two variants — table (rotary_cos/sin)
+    // Pack rotary into params. Two variants — table (rotary_cos/sin)
     // or inline (coords_3d). Mutually exclusive; both None = no rotary.
     TORCH_CHECK(!(rotary_cos_.has_value() && coords_3d_.has_value()),
                 "Pass either rotary_cos/sin (table variant) or coords_3d "
@@ -1394,7 +1393,7 @@ mha_varlen_bwd(const at::Tensor &dout,  // total_q x num_heads, x head_size
         params.rotary_cos_ptr = rotary_cos.data_ptr();
         params.rotary_sin_ptr = rotary_sin.data_ptr();
         params.is_rotary_interleaved = is_rotary_interleaved;
-        // Stage 4 v2 register-side rotation also needs chunk_dim/rope_base/
+        // The register-side inverse rotation also needs chunk_dim/rope_base/
         // coord_scale even in the table variant (used to derive axis/pair_idx
         // from per-element column index). The wrapper passes these in
         // chunk_dim_3d/etc. regardless of variant.

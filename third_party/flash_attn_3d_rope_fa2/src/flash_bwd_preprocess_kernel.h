@@ -246,9 +246,9 @@ inline __device__ void convert_dQ(const Params &params, const int nsplits) {
     #pragma unroll
     for (int i = 0; i < size(acc_dq); ++i) { acc_dq(i) *= params.scale_softmax_rp_dropout; }
 
-    // Lever B Stage 4 v2: register-side inverse rotation of dQ BEFORE
-    // smem write. Replaces the partition-mismatched smem-side approach
-    // that broke training. Same fix as the dK epilogue.
+    // Register-side inverse rotation of dQ BEFORE the smem write (the
+    // smem-side rotation has the same partition mismatch as in the dK
+    // epilogue).
     {
         const int cos_q_cell_base_token = (binfo.sum_s_q == -1) ? bidb * params.seqlen_q : binfo.sum_s_q;
         FLASH_NAMESPACE::apply_acc_inverse_rotary_3d<Element>(
@@ -264,9 +264,8 @@ inline __device__ void convert_dQ(const Params &params, const int nsplits) {
     cute::copy(smem_tiled_copy_dQ, taccdQrdQ, taccdQsdQ);
     __syncthreads();
 
-    // Lever B Stage 4: inverse-rotate sdQ in place. DISABLED while
-    // debugging A/B training divergence (mIoU 0.06 vs unfused 0.35 over
-    // one epoch). Wrapper falls back to Triton _inverse_prerotate_raw.
+    // Disabled smem-side inverse rotation of sdQ (partition mismatch);
+    // superseded by the register-side rotation of acc_dq above.
     if (false && params.rotary_dim > 0 && params.is_rotary_interleaved) {
         typename Kernel_traits::GmemTiledCopyRotcossin gmem_tiled_copy_rotary_dq;
         auto gmem_thr_copy_rotary_dq = gmem_tiled_copy_rotary_dq.get_thread_slice(tidx);

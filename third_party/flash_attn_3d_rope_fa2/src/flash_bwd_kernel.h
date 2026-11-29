@@ -496,7 +496,7 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
     const float alibi_slope = !Has_alibi || params.alibi_slopes_ptr == nullptr ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
     FLASH_NAMESPACE::Alibi<Is_causal> alibi(alibi_slope, binfo.actual_seqlen_k, binfo.actual_seqlen_q);
 
-    // Lever B (3D-RoPE training fusion in bwd): rotate Q and K in smem
+    // 3D-RoPE fusion in bwd: rotate Q and K in smem
     // before the SdP gemm reads them. Mirrors fwd's apply_rotary_smem_K /
     // apply_rotary_smem_Q. K is loaded once per kernel call → rotated once
     // (gated by k_rotated). Q is loaded per m_block iteration → rotated
@@ -522,7 +522,7 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
         cute::cp_async_wait<0>();
         __syncthreads();
 
-        // Lever B K-rotation: once per kernel call. K is loaded into sK
+        // K rotation: once per kernel call. K is loaded into sK
         // before this for-loop and reused across all m_block iterations.
         if (!k_rotated) {
             const int row_base_global_k = cos_k_cell_base_token_bwd + n_block * kBlockN;
@@ -556,7 +556,7 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
             k_rotated = true;
         }
 
-        // Lever B Q-rotation: per m_block iteration (each has a different sQ).
+        // Q rotation: per m_block iteration (each has a different sQ).
         if (params.rotary_dim > 0 && params.is_rotary_interleaved) {
             const int row_base_global_q = cos_q_cell_base_token_bwd + m_block * kBlockM;
             if (params.rotary_cos_ptr != nullptr) {
@@ -860,14 +860,12 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
     #pragma unroll
     for (int i = 0; i < size(acc_dk); ++i) { acc_dk(i) *= params.scale_softmax_rp_dropout; }
 
-    // Lever B Stage 4 v2: register-side inverse rotation of dK BEFORE the
-    // smem write. The earlier smem-side approach had a partition-mismatch
-    // bug (sdK was written via smem_tiled_copy_dKV but read for rotation
-    // via gmem_tiled_copy_QKV — different swizzle / coverage), causing
-    // catastrophic training divergence (val mIoU 0.06 vs unfused 0.35
-    // over 1 epoch; A/B job 287066251). Register-side rotation operates
-    // directly on the GMM accumulator with thr_mma.partition_C-derived
-    // (n, k) coords, avoiding smem entirely.
+    // Register-side inverse rotation of dK BEFORE the smem write. Rotating
+    // sdK in smem instead is wrong: sdK is written via smem_tiled_copy_dKV
+    // but would be read for rotation via gmem_tiled_copy_QKV (different
+    // swizzle / coverage). Register-side rotation operates directly on the
+    // GMM accumulator with thr_mma.partition_C-derived (n, k) coords,
+    // avoiding smem entirely.
     FLASH_NAMESPACE::apply_acc_inverse_rotary_3d<Element>(
         acc_dk, tiled_mma_dkv, tidx, params,
         kBlockN, kHeadDim,
@@ -963,12 +961,8 @@ inline __device__ void compute_dq_dk_dv_1colblock(const Params &params, const in
 
     __syncthreads();
 
-    // Lever B Stage 4: inverse-rotate sdK in place. DISABLED while
-    // debugging an A/B training divergence — single-step parity passed
-    // but actual training diverged (val mIoU 0.06 vs unfused 0.35 over
-    // one epoch). Suspect Stage 4 in-kernel inverse rotation has a
-    // subtle bug not exercised by parity tests. Wrapper falls back to
-    // Triton _inverse_prerotate_raw on dQ,dK.
+    // Disabled smem-side inverse rotation of sdK (partition mismatch, see
+    // above); superseded by the register-side rotation of acc_dk.
     if (false && params.rotary_dim > 0 && params.is_rotary_interleaved) {
         const int row_base_global_dk = cos_k_cell_base_token_bwd + n_block * kBlockN;
         // Re-partition sdK with the rotary copy atom (smem layout differs

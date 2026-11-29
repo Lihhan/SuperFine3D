@@ -1,7 +1,7 @@
 """Deterministic fixed spatial partition; no rings, halo, shifts or truncation."""
 import torch
 from torch.utils.checkpoint import checkpoint
-from pointelligence_grid.grid_sdpa import GridAttentionPrep, grid_sdpa
+from grid_attention.grid_sdpa import GridAttentionPrep, grid_sdpa
 
 
 def build_fixed_grid(coords, cell_size=8):
@@ -23,7 +23,7 @@ def build_fixed_grid(coords, cell_size=8):
 
 def cell_attention(q, k, v, coords, prep):
     # T1's Q/K already contain its physical-coordinate RoPE. Keep that exact
-    # convention and bypass Pointelligence's second rotation, not its kernel.
+    # convention and bypass the grid kernel's second rotation, not its kernel.
     return grid_sdpa(q, k, v, coords[:, 1:].float(), [prep],
                      q.shape[-1] ** -0.5, pre_rotated=True,
                      enable_telemetry=False)

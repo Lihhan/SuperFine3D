@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from .. import VarLenTensor, SparseTensor
 from .full_attn import sparse_scaled_dot_product_attention
 from .windowed_attn import sparse_windowed_scaled_dot_product_self_attention
-from .pointelligence_msga_attn import sparse_pointelligence_msga
+from .msga_attn import sparse_msga
 from .rope import SparseRotaryPositionEmbedder
 
 
@@ -106,7 +106,7 @@ class SparseMultiHeadAttention(nn.Module):
                 if self.qk_rms_norm:
                     q = self.q_rms_norm(q)
                     k = self.k_rms_norm(k)
-                # Pointelligence MSGA owns its absolute 3D-RoPE. Applying the
+                # MSGA applies its own absolute 3D-RoPE. Applying the
                 # TRELLIS RoPE here as well would rotate Q/K twice.
                 if self.use_rope and (self.attn_mode != "msga" or self.msga_rope_mode == "trellis"):
                     q, k = self.rope(q, k)
@@ -115,7 +115,7 @@ class SparseMultiHeadAttention(nn.Module):
                 h = sparse_scaled_dot_product_attention(qkv)
             elif self.attn_mode == "msga":
                 q, k, v = qkv.unbind(dim=-3)
-                h = sparse_pointelligence_msga(
+                h = sparse_msga(
                     q, k, v,
                     cell_scaler=self.msga_cell_scaler,
                     ring_mult=self.msga_ring_mult,

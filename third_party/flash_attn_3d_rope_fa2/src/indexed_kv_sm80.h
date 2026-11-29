@@ -17,9 +17,8 @@ using namespace cute;
 // ────────────────────────────────────────────────────────────────────────────
 // MSGA indexed fused-KV loader — FA-2 port.
 //
-// PROVENANCE: copied from the fa3 fork's src/indexed_kv_sm80.h (MSGA Stage A,
-// itself adapted from FA-3's PagedKVManager) into this fa2 csrc, per the
-// copy-with-provenance convention (no cross-package includes). The loader is
+// Adapted from FA-3's PagedKVManager (kept self-contained here: no
+// cross-package includes). The loader is
 // already cp.async/sm_8x-native — exactly the copy mechanism FA-2's own
 // GmemTiledCopyQKV uses — so it ports with two deliberate adaptations:
 //

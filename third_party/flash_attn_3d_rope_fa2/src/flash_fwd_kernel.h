@@ -317,7 +317,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
     const float alibi_slope = !Has_alibi || params.alibi_slopes_ptr == nullptr ? 0.0f : reinterpret_cast<float *>(params.alibi_slopes_ptr)[bidb * params.alibi_slopes_batch_stride + bidh] / params.scale_softmax;
     FLASH_NAMESPACE::Mask<Is_causal, Is_local, Has_alibi> mask(binfo.actual_seqlen_k, binfo.actual_seqlen_q, params.window_size_left, params.window_size_right, alibi_slope);
 
-    // Lever B Phase B.4 (FA-2 training-time fused 3D-RoPE): rotate Q,K
+    // Fused 3D-RoPE (FA-2 forward): rotate Q,K
     // in smem in-place after they land. Active when
     // `params.rotary_dim > 0` (caller must only pass rotary in
     // non-AppendKV training mode; this function is the non-AppendKV
@@ -433,7 +433,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
         FLASH_NAMESPACE::cp_async_wait<0>();
         __syncthreads();
 
-        // Lever B: rotate K[n_block] in smem (every iter), and Q in smem
+        // Rotate K[n_block] in smem (every iter), and Q in smem
         // once on the very first iter.
         apply_rotary_smem_K(n_block);
         if (masking_step == 0) { apply_rotary_smem_Q(); }
@@ -531,7 +531,7 @@ inline __device__ void compute_attn_1rowblock(const Params &params, const int bi
         clear(acc_s);
         FLASH_NAMESPACE::cp_async_wait<0>();
         __syncthreads();
-        // Lever B: rotate K[n_block] in smem (every iter; Q already done
+        // Rotate K[n_block] in smem (every iter; Q already done
         // once during the masking-loop's first iter).
         apply_rotary_smem_K(n_block);
         if (indexed_kv) {

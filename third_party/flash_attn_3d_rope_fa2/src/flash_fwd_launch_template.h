@@ -199,13 +199,12 @@ void run_mha_fwd_hdim64(Flash_fwd_params &params, cudaStream_t stream) {
             //
             // Fragmented-varlen dispatch (MSGA cell attention): when the mean
             // q-segment sits well under kBlockM=128, most segments run ONE
-            // mostly-padding last tile on BOTH axes (cyc-42 audit: nuScenes
-            // p50=6 tokens/cell pads x6+ at production shapes; waymo x2+). A
-            // square 64x64 config quarters the padded MACs; precedent: the
+            // mostly-padding last tile on BOTH axes (with ~6 tokens per cell
+            // the padding exceeds 6x). A square 64x64 config quarters the padded MACs; precedent: the
             // hd96 sm8x causal path below already picks 64x64 as its fastest
             // config. Dispatch reads only host-known scalars (total_q / b =
             // mean q-segment) — no device sync. FA3D_FA2_FWD_TILE={128,64}
-            // forces a side (A/B benching); unset/0 = this auto rule.
+            // forces a side (for benchmarking); unset/0 = this auto rule.
             static const char* tile_env = std::getenv("FA3D_FA2_FWD_TILE");
             const int tile_force = tile_env ? std::atoi(tile_env) : 0;
             const bool small_tile = tile_force == 64

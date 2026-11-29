@@ -7,19 +7,19 @@ graph break). FA-2's C++ ops are pybind11-bound (``m.def``, not
 ``custom_op``. From Dynamo's perspective the op is opaque; inside the
 op body the pybind11 calls run normally.
 
-Lever B (3D-RoPE training fusion in FA-2 fwd + bwd):
+3D-RoPE fusion in FA-2 fwd + bwd:
 - Forward: when ``coords`` is provided, the wrapper passes the raw (unrotated)
   Q,K plus the rotary spec (cos/sin tables in the table variant, or the coords
   pointer + chunk_dim/rope_base/coord_scale in the default inline variant) to
   the FA-2 ``varlen_fwd`` op; the kernel rotates Q,K in shared memory before
   the QK GEMM consumes them.
-- Backward (Phase B.3 + Stage 4, fully in-kernel — no Triton calls): the
+- Backward (fully in-kernel — no Triton calls): the
   wrapper passes raw Q,K + the same rotary spec to ``varlen_bwd``. The kernel
   rotates Q,K in smem before the SdP GEMM and inverse-rotates dQ,dK in the dK
   epilogue / dQ postprocess (R(-θ) in registers from per-element coords). This
-  replaced the earlier hybrid (Triton prerotate → rotary-unaware FA-2 bwd →
-  Triton inverse_prerotate); R(-θ) commutes with the atomic-add accumulation
-  in dQ since rotation is linear, so both are mathematically equivalent.
+  is mathematically equivalent to a Triton prerotate → rotary-unaware FA-2 bwd
+  → Triton inverse-prerotate pipeline: R(-θ) commutes with the atomic-add
+  accumulation in dQ since rotation is linear.
 
 When ``coords`` is None: bit-identical pass-through to upstream FA-2.
 """
@@ -75,16 +75,10 @@ def varlen_qkvpacked_fwd(
         assert coords.dim() == 2 and coords.size(0) == qkv.size(0) and coords.size(1) == 3, \
             f"coords must be [{qkv.size(0)}, 3], got {coords.shape}"
         if use_rotary_tables:
-            # Table variant: build cos/sin once, kernel reads gmem.
-            from sparse_engines.build_3d_rope_tables import build_3d_rope_cos_sin_tables
-            # `pad_to=16` ensures flash_api.cpp's % 16 == 0 host check passes.
-            rotary_cos, rotary_sin, _padded_rotary_dim = build_3d_rope_cos_sin_tables(
-                coords.float().contiguous(), rotary_dim,
-                chunk_dim=chunk_dim, base=rope_base,
-                coord_scale=coord_scale,
-                dtype=qkv.dtype,
-                pad_to=16,
-            )
+            # Table variant: the kernel reads cos/sin tables from gmem.
+            raise NotImplementedError(
+                "use_rotary_tables=True needs precomputed cos/sin tables, which this "
+                "package does not build; use the default inline variant")
         else:
             # Inline variant: pass coords + scalars; kernel computes cos/sin
             # in registers per attention block (no gmem cos/sin traffic).
@@ -112,10 +106,10 @@ def varlen_qkvpacked_fwd(
         0.0,                            # softcap
         return_attn_probs,
         None,                           # gen_
-        rotary_cos,                     # Lever B table variant: cos/sin from gmem
+        rotary_cos,                     # table variant: cos/sin from gmem (unused here)
         rotary_sin,
         True if coords is not None else False,  # is_rotary_interleaved
-        coords_arg,                     # Lever B inline variant: coords for in-register cos/sin
+        coords_arg,                     # inline variant: coords for in-register cos/sin
         chunk_dim,
         rope_base,
         coord_scale,
@@ -162,7 +156,7 @@ def _backward(ctx, grad_out, grad_softmax_lse, grad_rng_state):
     (qkv, out, softmax_lse, cu_seqlens, rng_state, coords,
      kv_row_indices) = ctx.saved_tensors
 
-    # Lever B Phase B.3 + Stage 4 (FA-2): the bwd kernel rotates Q,K in
+    # The bwd kernel rotates Q,K in
     # smem before the SdP gemm and inverse-rotates dQ,dK in the dK
     # epilogue / dQ postprocess. Wrapper passes raw qkv + rotary params
     # to the op. No Triton calls.
@@ -174,14 +168,9 @@ def _backward(ctx, grad_out, grad_softmax_lse, grad_rng_state):
         max_rotary_dim = min(head_dim, 3 * ctx.chunk_dim)
         rotary_dim = (max_rotary_dim // ctx.chunk_dim) * ctx.chunk_dim
         if ctx.use_rotary_tables:
-            from sparse_engines.build_3d_rope_tables import build_3d_rope_cos_sin_tables
-            rotary_cos, rotary_sin, _padded = build_3d_rope_cos_sin_tables(
-                coords.float().contiguous(), rotary_dim,
-                chunk_dim=ctx.chunk_dim, base=ctx.rope_base,
-                coord_scale=ctx.coord_scale,
-                dtype=qkv.dtype,
-                pad_to=16,
-            )
+            raise NotImplementedError(
+                "use_rotary_tables=True needs precomputed cos/sin tables, which this "
+                "package does not build; use the default inline variant")
         else:
             coords_arg = coords.float().contiguous()
 
@@ -215,10 +204,10 @@ def _backward(ctx, grad_out, grad_softmax_lse, grad_rng_state):
         False,                          # deterministic
         None,                           # gen_
         rng_state,
-        rotary_cos,                     # Lever B table variant
+        rotary_cos,                     # table variant (unused here)
         rotary_sin,
         True if ctx.had_rotary else False,  # is_rotary_interleaved
-        coords_arg,                     # Lever B inline variant
+        coords_arg,                     # inline variant
         ctx.chunk_dim if ctx.had_rotary else 0,
         ctx.rope_base,
         ctx.coord_scale,
@@ -226,10 +215,9 @@ def _backward(ctx, grad_out, grad_softmax_lse, grad_rng_state):
         kv_row_indices,                 # MSGA indexed fused-KV — LAST arg in the C++ bwd schema
     )
 
-    # Stage 4 v2: kernel applies R(-θ) to dQ/dK in registers (before the
-    # smem write) using thr_mma.partition_C-derived per-element coords.
-    # Replaces the smem-side approach that had a partition mismatch.
-    # Wrapper is now Triton-free for rotary in bwd.
+    # The kernel applies R(-θ) to dQ/dK in registers (before the smem
+    # write) using thr_mma.partition_C-derived per-element coords, so the
+    # wrapper needs no Triton pass for the rotary backward.
 
     if indexed:
         # Sequential cast-and-free (peak-memory discipline — the fp32
@@ -243,8 +231,7 @@ def _backward(ctx, grad_out, grad_softmax_lse, grad_rng_state):
     # filled in place (indexed mode: dk/dv copied in just above), so dqkv IS
     # torch.stack([dq,dk,dv], dim=1) bit-for-bit. Return it directly — the
     # former torch.stack re-copied the full gradient ([N,3,H,hd]) into a
-    # fresh buffer for no reason (~14% of the backward at production scale,
-    # cycle-18 NCU: a [N,3,H,hd] CatArrayBatchedCopy).
+    # fresh buffer for no reason (~14% of the backward at production scale).
     # Op has 13 inputs; only qkv is differentiable (coords are positions,
     # kv_row_indices is an int index → None).
     return (dqkv, None, None, None, None, None, None, None, None, None, None,
@@ -277,24 +264,24 @@ def flash_attn_3d_rope_fa2_varlen_qkvpacked_func(
 
     ``coords=None``: bit-identical pass-through to upstream (no rotary).
 
-    ``coords`` provided + ``use_rotary_tables=True``: build cos/sin
-    tables in gmem (via ``build_3d_rope_cos_sin_tables``); kernel reads
-    them during the in-kernel rotation. Higher gmem bandwidth pressure
-    but simpler kernel arithmetic.
+    ``coords`` provided + ``use_rotary_tables=True``: the kernel reads
+    precomputed cos/sin tables from gmem. The C++ op supports it, but this
+    package does not build the tables, so the wrapper raises
+    ``NotImplementedError``.
 
     ``coords`` provided + ``use_rotary_tables=False`` (default): no
     tables — kernel takes the coords pointer + (chunk_dim, rope_base,
     coord_scale) and computes cos/sin per attention block in registers
-    via ``apply_rotary_3d_inline_interleaved``. Per cycle 5p Lever C
-    analysis, this is the bandwidth-bound win at small rotary_dim
+    via ``apply_rotary_3d_inline_interleaved``. This is the
+    bandwidth-bound win at small rotary_dim
     (e.g. hd=32 / chunk_dim=8 / rotary_dim=24 → only 12 fp16 cos values
     per token).
 
-    Backward (both variants): fully in-kernel (Phase B.3 + Stage 4) — the
+    Backward: fully in-kernel — the
     FA-2 bwd kernel rotates Q,K in smem before the SdP GEMM and inverse-rotates
     dQ,dK in the dK epilogue / dQ postprocess. No Triton calls. Mathematically
-    equivalent to the earlier Triton-hybrid (R(-θ) commutes with atomic-add
-    accumulation since rotation is linear).
+    equivalent to a Triton prerotate / inverse-prerotate hybrid (R(-θ)
+    commutes with atomic-add accumulation since rotation is linear).
 
     Args:
         qkv: [total_q, 3, num_heads, head_dim] in cell-sorted order.
@@ -304,8 +291,8 @@ def flash_attn_3d_rope_fa2_varlen_qkvpacked_func(
         chunk_dim: channels per spatial axis (default 16).
         rope_base: RoPE frequency base (default 10000.0).
         coord_scale: scalar multiplier folded into cos/sin (default 1.0).
-        use_rotary_tables: select table variant (True) or inline variant
-            (False, default).
+        use_rotary_tables: select the table variant (True, not built by
+            this package) or the inline variant (False, default).
         kv_row_indices: optional [total_q] int32 — MSGA indexed fused-KV.
             The kernel reads K/V row ``kv_row_indices[r]`` of the packed
             ``qkv[:, 1] / qkv[:, 2]`` for each varlen position ``r`` (the

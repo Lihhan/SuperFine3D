@@ -1,22 +1,22 @@
-"""TRELLIS.2 adapter around the vendored Pointelligence MSGA runtime."""
+"""TRELLIS.2 adapter around the multi-scale grid attention (MSGA) runtime in trellis2.grid_attention."""
 import math
 from typing import Sequence
 
 import torch
 
 from .. import SparseTensor
-from trellis2.third_party.pointelligence.layers.grid_shift_builder import GridShiftBuilder
-from trellis2.third_party.pointelligence.sparse_engines.multi_scale_grid_attention import (
+from trellis2.grid_attention.grid_shift_builder import GridShiftBuilder
+from trellis2.grid_attention.multi_scale_grid_attention import (
     build_cell_multiscale_idx,
     multi_scale_grid_attention,
     num_active_rings,
 )
-from trellis2.third_party.pointelligence.sparse_engines.prerotate_rope_triton import (
+from trellis2.grid_attention.prerotate_rope_triton import (
     compute_msga_rope_params,
 )
 
 
-def sparse_pointelligence_msga(
+def sparse_msga(
     q: SparseTensor,
     k: SparseTensor,
     v: SparseTensor,
@@ -24,7 +24,7 @@ def sparse_pointelligence_msga(
     cell_scaler: float,
     ring_mult: Sequence[float],
     samples_per_ring: int,
-    rope_mode: str = "pointelligence",
+    rope_mode: str = "msga",
     num_partitions: int = 1,
     partition_index: int = 0,
     fa_backend: str = "auto",
@@ -32,7 +32,7 @@ def sparse_pointelligence_msga(
     fixed_shift_fractions=((0.0, 0.0, 0.0), (0.5, 0.5, 0.5)),
     full_ring0: bool = False,
 ) -> SparseTensor:
-    """Run Pointelligence MSGA on TRELLIS sparse tokens.
+    """Run MSGA on TRELLIS sparse tokens.
 
     The Shape SLat integer coordinates are the voxel-native coordinate system,
     so ``grid_size=1`` and ``cell_scaler`` is measured in latent-grid pitches.
@@ -43,7 +43,7 @@ def sparse_pointelligence_msga(
     """
     if not (q.coords.data_ptr() == k.coords.data_ptr() == v.coords.data_ptr()):
         raise ValueError("MSGA q/k/v must share the same Shape SLat coordinates")
-    if rope_mode not in {"pointelligence", "trellis"}:
+    if rope_mode not in {"msga", "trellis"}:
         raise ValueError(f"Unknown MSGA RoPE mode: {rope_mode}")
     if fa_backend not in {"auto", "fa2", "fa3"}:
         raise ValueError(f"Unknown MSGA FlashAttention backend: {fa_backend}")
@@ -55,7 +55,7 @@ def sparse_pointelligence_msga(
     partition_index = int(partition_index) % num_partitions
     n_oct = len(ring_mult) if stable_coverage else num_active_rings(ring_mult)
     cache_name = (
-        f"pointelligence_msga_cs{float(cell_scaler):g}"
+        f"msga_cs{float(cell_scaler):g}"
         f"_oct{n_oct}_spr{int(samples_per_ring)}"
         f"_rope{rope_mode}_parts{num_partitions}"
         f"_stable{int(stable_coverage)}_fullr0{int(full_ring0)}"

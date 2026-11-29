@@ -11,7 +11,7 @@ __attributes = {
     # SLat Generation
     'SLatFlowModel': 'structured_latent_flow',
     'ElasticSLatFlowModel': 'structured_latent_flow',
-    'ElasticPointelligenceMSGASLatFlowModel': 'structured_latent_flow',
+    'ElasticMSGASLatFlowModel': 'structured_latent_flow',
     'ElasticMSGAGlobalLRGuidanceSLatFlowModel': 'structured_latent_flow',
     'ElasticMSGAPyramidLRGuidanceSLatFlowModel': 'structured_latent_flow',
     'ElasticMSGASelectLRGuidanceSLatFlowModel': 'structured_latent_flow',

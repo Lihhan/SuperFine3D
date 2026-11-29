@@ -244,14 +244,14 @@ class ElasticLocalSLatFlowModel(ElasticSLatFlowModel):
                 attn.shift_window = None
 
 
-class ElasticPointelligenceMSGASLatFlowModel(ElasticSLatFlowModel):
-    """Official TRELLIS.2 weights with Pointelligence MSGA self-attention."""
+class ElasticMSGASLatFlowModel(ElasticSLatFlowModel):
+    """Official TRELLIS.2 weights with multi-scale grid attention (MSGA) self-attention."""
     def __init__(
         self,
         msga_cell_scaler: float = 8.0,
         msga_ring_mult=(1.0, 0.5),
         msga_samples_per_ring: int = 16,
-        msga_rope_mode: str = "pointelligence",
+        msga_rope_mode: str = "msga",
         msga_num_partitions: int = 1,
         msga_partition_gate_threshold_normalized: Optional[float] = None,
         msga_timestep_scale: float = 1000.0,
@@ -267,7 +267,7 @@ class ElasticPointelligenceMSGASLatFlowModel(ElasticSLatFlowModel):
     ):
         super().__init__(**kwargs)
         if self.pe_mode != "rope":
-            raise ValueError("Pointelligence MSGA comparison requires pe_mode='rope'")
+            raise ValueError("MSGA self-attention requires pe_mode='rope'")
         self.msga_cell_scaler = float(msga_cell_scaler)
         self.msga_ring_mult = tuple(float(x) for x in msga_ring_mult)
         self.msga_samples_per_ring = int(msga_samples_per_ring)
@@ -311,7 +311,7 @@ class ElasticPointelligenceMSGASLatFlowModel(ElasticSLatFlowModel):
         if not 0 <= self.msga_far_min_scale <= 1:
             raise ValueError("msga_far_min_scale must lie in [0,1]")
         self._msga_base_ring_mult = self.msga_ring_mult
-        if msga_rope_mode not in {"pointelligence", "trellis"}:
+        if msga_rope_mode not in {"msga", "trellis"}:
             raise ValueError(f"Unknown MSGA RoPE mode: {msga_rope_mode}")
         self.msga_rope_mode = msga_rope_mode
         for block_index, block in enumerate(self.blocks):
@@ -393,7 +393,7 @@ class ElasticPointelligenceMSGASLatFlowModel(ElasticSLatFlowModel):
         return super().forward(x, t, cond, concat_cond=concat_cond, **kwargs)
 
 
-class ElasticMSGAGlobalLRGuidanceSLatFlowModel(ElasticPointelligenceMSGASLatFlowModel):
+class ElasticMSGAGlobalLRGuidanceSLatFlowModel(ElasticMSGASLatFlowModel):
     """Experiment B: stable MSGA plus bounded global LR latent guidance."""
     def __init__(self, lr_guidance_blocks=(5, 11, 17, 23, 29), lr_memory_grid_size=8,
                  lr_resolution=32, lr_coord_scale=2.0, lr_schedule_low=0.2,

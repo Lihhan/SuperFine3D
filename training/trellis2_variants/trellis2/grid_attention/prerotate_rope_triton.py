@@ -41,7 +41,7 @@ def compute_chunk_dim_per_axis(head_dim: int) -> int:
     not a modelling choice. The prerotate kernels now pad ``half_dim`` up to
     a power of two and mask the padding, so a non-pow2 ``half_dim`` (e.g. 5
     at head_dim=32) is handled transparently and every usable channel is
-    rotated. See attn_extreme cyc-17 / the attn_ablation cyc-1 handoff (Fix 4).
+    rotated.
     """
     assert head_dim > 0, f"head_dim must be positive, got {head_dim}"
     out = 2 * (head_dim // 6)
@@ -72,11 +72,10 @@ def compute_rope_params(
     The ``nyquist_factor`` controls how aggressive the highest-frequency pair
     is. ``nyquist_factor=2`` matches the literal Nyquist of the voxel grid
     (period = 2 voxels), which sounds principled but in practice puts pair[0]
-    in saturation: at PNT's cell_scaler=14, pair[0] does 7 full rotations
-    within the cell, and sub-voxel coord noise (RandomJitter, GridSample
-    rounding, RandomScale) corrupts the rotation phase across multiple
-    periods. Cycle 5b's adaptive-RoPE arm collapsed under this regime at
-    S3DIS ep 21. ``nyquist_factor=4`` gives 2× oversampling — pair[0] period
+    in saturation: at cell_scaler=14, pair[0] does 7 full rotations
+    within the cell, and sub-voxel coord noise (jitter, grid-sampling
+    rounding, random scaling) corrupts the rotation phase across multiple
+    periods, which can destabilise training. ``nyquist_factor=4`` gives 2× oversampling — pair[0] period
     is 4 voxels and within-cell rotation count drops to cell_scaler/4 = 3.5,
     well below saturation while still giving plenty of fine spatial
     resolution.
@@ -95,7 +94,7 @@ def compute_rope_params(
     grid_size doubles).
 
     Compare to the legacy fixed ``base=10000`` and ``coord_scale=1.0`` (i.e.
-    coords in metres directly): with PNT's ``head_dim=16`` (so chunk_dim=4,
+    coords in metres directly): with ``head_dim=16`` (so chunk_dim=4,
     half_dim=2), cell_scaler=14, and the now-default nyquist_factor=2, we
     get base = 7² = 49 — orders of magnitude smaller. The legacy 10000 was
     inherited from 1D-RoPE in LLMs and badly mismatches our spatial scales.
@@ -103,13 +102,13 @@ def compute_rope_params(
     Args:
         chunk_dim_per_axis: per-axis channel count from
             :func:`compute_chunk_dim_per_axis`. Must be even and ≥ 2.
-        cell_scaler: number of voxels per cell axis (PNT's GridShiftBuilder
+        cell_scaler: number of voxels per cell axis (``GridShiftBuilder``
             ``cell_scaler``). Common values 7, 14.
         grid_size: voxel grid size in metres at the stage where this RoPE
-            is applied (doubles per pooling step in PNT).
+            is applied (doubles per pooling step in a U-Net hierarchy).
         nyquist_factor: ratio λ_min / grid_size. ``2.0`` (default) matches
             the literal Nyquist of the voxel grid. ``4.0`` is 2x oversampled
-            (recommended after cycle 5b's at-Nyquist instability). Must
+            (recommended: the at-Nyquist setting can be unstable). Must
             satisfy ``cell_scaler > nyquist_factor`` so the band has > 1
             wavelength of dynamic range.
 
@@ -182,8 +181,8 @@ def compute_msga_rope_params(
     DISJOINT shells [r_{o-1}, r_o), r_o = cell·2^o, so the reach is one ball
     of radius cell·2^o_max, NOT a radial stack) plus ½ query-cell + ½
     neighbour-cell. ``num_octaves == 0`` (pure GridAttention) ⇒ ring_reach =
-    1 (own cell only). Hoisted here so PNT, the LitePT MSGAAdapter, and the
-    operator share ONE band derivation instead of each re-deriving it.
+    1 (own cell only). Hoisted here so every MSGA caller and the operator
+    share ONE band derivation instead of each re-deriving it.
 
     Returns ``(chunk_dim, rope_base, coord_scale)`` for the
     ``angle = coord · coord_scale · base^(-k/half_dim)`` kernel formula.
@@ -272,7 +271,7 @@ def _prerotate_3d_rope_kernel(
     masked load/store pairs per head (even/imag split in global memory, 50%
     sector use × ``half_dim/PAIR_PAD`` lane masking) plus a separate
     passthrough copy, and ran ~3.1–3.4× off the bandwidth roofline at
-    production shapes (cyc-42 R2 reprofile). The even/odd split now happens
+    production shapes. The even/odd split now happens
     in registers (``_rope_rotate_row``), and the passthrough channels ride
     the same uniform rotation expression with angle 0 (bitwise via the raw
     select). Numerics are bit-identical to the per-axis form: same
@@ -429,7 +428,7 @@ def _inverse_prerotate_raw(x, coords, chunk_dim, base, coord_scale=1.0):
     return _prerotate_launch(x, coords, chunk_dim, base, coord_scale, True)
 
 
-@triton_op("pnt_prerotate::prerotate_3d_rope", mutates_args={})
+@triton_op("rope_prerotate::prerotate_3d_rope", mutates_args={})
 def _prerotate_3d_rope_op(
     x: torch.Tensor, coords: torch.Tensor, chunk_dim: int, base: float,
     coord_scale: float,
@@ -474,7 +473,7 @@ def prerotate_3d_rope(x, coords, chunk_dim=16, base=10000.0, coord_scale=1.0):
     """Pre-rotate x using absolute 3D coordinates for RoPE.
 
     Autograd-compatible: backward applies inverse rotation to gradients.
-    Compile-safe: routes through the ``pnt_prerotate::prerotate_3d_rope``
+    Compile-safe: routes through the ``rope_prerotate::prerotate_3d_rope``
     triton_op (register_autograd + register_fake), so it traces under
     ``torch.compile`` as a registered leaf instead of graph-breaking.
 
@@ -513,7 +512,7 @@ def _prerotate_qk_launch(xq, xk, coords, chunk_dim, base, coord_scale, inverse):
     return outq, outk
 
 
-@triton_op("pnt_prerotate::prerotate_3d_rope_qk", mutates_args={})
+@triton_op("rope_prerotate::prerotate_3d_rope_qk", mutates_args={})
 def _prerotate_3d_rope_qk_op(
     xq: torch.Tensor, xk: torch.Tensor, coords: torch.Tensor,
     chunk_dim: int, base: float, coord_scale: float,
@@ -564,7 +563,7 @@ def prerotate_3d_rope_qk(q, k, coords, chunk_dim=16, base=10000.0, coord_scale=1
     CONTRACT — this fuses on the assumption that Q and K are rotated by the
     SAME coordinate frame. Use it ONLY when q and k positionally align (the
     MSGA production path, where ``coords_q == coords_k``). If Q and K have
-    DIFFERENT coords (e.g. the cyc-28 ``prep_kv`` corruption probe, or any
+    DIFFERENT coords (e.g. a separate ``prep_kv`` partition for K/V, or any
     cross-attention with distinct query/key positions), this entry point is
     WRONG — call ``prerotate_3d_rope`` separately on each. The guards below
     fail loudly on the structurally-detectable misuse modes; the
@@ -603,7 +602,7 @@ def prerotate_3d_rope_qk(q, k, coords, chunk_dim=16, base=10000.0, coord_scale=1
 # The MSGA production prerotate path does three separate index_select gathers
 # (q, k, coords) into cell-sorted order, then runs `_prerotate_3d_rope_qk_kernel`
 # on the pre-sorted tensors. Each gather is a full [N,H,E] / [N,3] HBM
-# round-trip (~258 MB each for q/k at waymo production shapes). This variant
+# round-trip (~258 MB each for q/k at large production shapes). This variant
 # folds those gathers INTO the rotation kernel ("gather-on-load"): the kernel
 # loads the SOURCE rows q[perm_q[tok]] / k[perm_k[tok]] / coords[perm_q[tok]]
 # directly (indexed loads), rotates, and writes q_rot[tok] / k_rot[tok] in
@@ -617,8 +616,8 @@ def prerotate_3d_rope_qk(q, k, coords, chunk_dim=16, base=10000.0, coord_scale=1
 #
 # perm_q drives BOTH q's feature load AND the coords load (Q-side coordinate
 # frame); perm_k drives only k's feature load. In the MSGA production path
-# perm_q == perm_k == prep.perm; the cyc-28 corruption probe passes
-# perm_k = prep_kv.perm != perm_q so they are kept separate.
+# perm_q == perm_k == prep.perm; a separate K/V partition passes
+# perm_k = prep_kv.perm != perm_q, so they are kept separate.
 
 
 @triton.jit
@@ -718,7 +717,7 @@ def _prerotate_qk_gathered_launch(q, k, coords, perm_q, perm_k,
     return outq, outk
 
 
-@triton_op("pnt_prerotate::prerotate_3d_rope_qk_gathered", mutates_args={})
+@triton_op("rope_prerotate::prerotate_3d_rope_qk_gathered", mutates_args={})
 def _prerotate_3d_rope_qk_gathered_op(
     q: torch.Tensor, k: torch.Tensor, coords: torch.Tensor,
     perm_q: torch.Tensor, perm_k: torch.Tensor, inv_perm_q: torch.Tensor,
@@ -808,8 +807,8 @@ def prerotate_3d_rope_qk_gathered(q, k, coords, perm_q, perm_k,
     forward AND backward, while eliminating the three separate index_select
     launches + their HBM round-trips. ``perm_q`` drives q's feature load and the
     coords load (Q-side frame); ``perm_k`` drives k's feature load. In the MSGA
-    production path the two perms are identical; the corruption probe passes
-    distinct perms.
+    production path the two perms are identical; a separate K/V partition
+    passes distinct perms.
 
     Args:
         q, k: ``[N, H, E]`` UNSORTED source tensors (same shape AND dtype).
@@ -925,7 +924,7 @@ def _prerotate_gathered_launch(x, coords, perm, chunk_dim, base, coord_scale):
     return out
 
 
-@triton_op("pnt_prerotate::prerotate_3d_rope_gathered", mutates_args={})
+@triton_op("rope_prerotate::prerotate_3d_rope_gathered", mutates_args={})
 def _prerotate_3d_rope_gathered_op(
     x: torch.Tensor, coords: torch.Tensor, perm: torch.Tensor,
     inv_perm: torch.Tensor, chunk_dim: int, base: float, coord_scale: float,

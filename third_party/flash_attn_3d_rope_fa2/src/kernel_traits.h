@@ -353,7 +353,7 @@ struct Flash_bwd_kernel_traits : public Base {
                         GmemLayoutAtomdQaccum{},
                         Layout<Shape < _1, _4>>{}));  // Val layout, 4 vals per store
 
-    // Lever B (3D-RoPE training fusion in bwd): rotary cos/sin gmem copy.
+    // 3D-RoPE fusion in bwd: rotary cos/sin gmem copy.
     // Mirrors fwd's GmemTiledCopyRotcossin — 64-bit aligned, 4 vals per
     // load (one fp16 pair). Used for table-variant in-kernel rotation.
     using GmemLayoutAtomRotcossin = GmemLayoutAtom;

@@ -80,10 +80,10 @@ class ElasticDualResolutionSLatFlowModel(ElasticSLatFlowModel):
         return [(int(batch),idx) for batch,idx in zip(unique[:,0].tolist(),order.split(counts))]
 
     def _msga_routes(self,x,shift):
-        # Use Pointelligence's own partition, graph, Hamilton budget and strided
+        # Use the MSGA runtime's partition, graph, Hamilton budget and strided
         # representative builder. Cache indices only; K/V remain current-layer.
-        from trellis2.third_party.pointelligence.layers.grid_shift_builder import GridShiftBuilder
-        from trellis2.third_party.pointelligence.sparse_engines.multi_scale_grid_attention import build_cell_multiscale_idx,_build_fused_kv
+        from trellis2.grid_attention.grid_shift_builder import GridShiftBuilder
+        from trellis2.grid_attention.multi_scale_grid_attention import build_cell_multiscale_idx,_build_fused_kv
         key=f'm0m1_routes_{self.cell_size}_{shift}_{self.msga_ring_mult}_{self.msga_samples_per_ring}'
         cached=x.get_spatial_cache(key)
         if cached is not None:return cached

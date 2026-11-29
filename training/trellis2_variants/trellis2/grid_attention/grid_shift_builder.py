@@ -21,7 +21,7 @@ from typing import List, Optional, Sequence
 import torch
 from torch import Tensor
 
-from ..sparse_engines.grid_sdpa import GridAttentionPrep
+from .grid_sdpa import GridAttentionPrep
 
 
 # Spatial primes used to fold (cx, cy, cz, batch) into a single int64 hash.

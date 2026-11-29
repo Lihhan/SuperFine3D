@@ -1,10 +1,10 @@
-"""Pointelligence MSGA topology, fixed-budget nearest ring specialization.
+"""MSGA topology, fixed-budget nearest ring specialization.
 
 All own-cell tokens plus representatives from the 26 touching cells enter
 ONE softmax. Unlike upstream own-cell-relative budgets, the approved TF6
 ring budget is an absolute 128 tokens shared across neighbours. No shifts.
 Already-rotated Q/K are consumed directly; there is no second RoPE.
-The implementation uses the same FA varlen primitive as Pointelligence.
+The implementation uses the same FA varlen primitive as grid_attention.
 """
 from dataclasses import dataclass
 from itertools import product

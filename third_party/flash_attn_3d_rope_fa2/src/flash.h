@@ -96,7 +96,7 @@ struct Flash_fwd_params : public Qkv_params {
     void * __restrict__ rotary_cos_ptr;
     void * __restrict__ rotary_sin_ptr;
 
-    // ─── Lever B: 3D-RoPE fused rotation ───────────────────────────────────
+    // ─── 3D-RoPE fused rotation ────────────────────────────────────────────
     // When coords_3d_ptr is non-null, the inner attention kernel applies
     // 3D rotary position embedding to Q and K in-register before the GEMM.
     // Coords are per-token absolute (x, y, z) world-space positions.
@@ -120,9 +120,6 @@ struct Flash_fwd_params : public Qkv_params {
     // Backward (applied to dQ and dK at kernel epilogue, per channel):
     //   if is_even: dx_rot = dx*cos(angle) + partner_dx*sin(angle)
     //   else:       dx_rot = dx*cos(angle) - partner_dx*sin(angle)
-    //
-    // Pyref oracle:
-    // tests/unittest/refs/grid_sdpa_pyref.py::absolute_rope_pyref
     void * __restrict__ coords_3d_ptr;
     int chunk_dim_3d;
     float rope_base_3d;
@@ -138,7 +135,7 @@ struct Flash_fwd_params : public Qkv_params {
     // one token set; byte-identical legacy behavior).
     void * __restrict__ coords_3d_k_ptr;
 
-    // ─── MSGA indexed fused-KV (Stage A, FA-2 port) ─────────────────────────
+    // ─── MSGA indexed fused-KV ──────────────────────────────────────────────
     // When non-null: [total_k] int32 row indices, CSR'd by cu_seqlens_k like
     // the packed K rows they replace. k_ptr/v_ptr are then SOURCE buffers
     // [N_src, h_k, d] and the row the kernel would have read at packed
