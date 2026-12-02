@@ -57,16 +57,22 @@ def sobel_lean(x):
 import threading as _thr
 _LSL=_thr.local();_LSC=_thr.Condition();_LSP=[];_LSA=[0]   # opt-in exact (CAMREF_LOCKSTEP): the running Powell starts (threads)
 def _ls_flush():                                          # rasterize their pending cameras in ONE nvdiffrast call; each start
-    import nvdiffrast.torch as _dr                        # then shades/compares its own image with the usual code. Per-image
-    rb,_=_dr.rasterize(raster.ctx(),torch.cat([p_['clip'] for p_ in _LSP],0).contiguous(),_LSFi,(S,S))   # rasters are bitwise
-    for i_,p_ in enumerate(_LSP):p_['tri']=rb[i_].double()[...,3].long()-1;p_['done']=True             # equal to single calls
-    torch.cuda.current_stream().synchronize();_LSP.clear();_LSC.notify_all()                           # (test_rasterbatch.py)
+    try:                                                  # then shades/compares its own image with the usual code. Per-image
+        import nvdiffrast.torch as _dr                    # rasters are bitwise equal to single calls (test_rasterbatch.py)
+        rb,_=_dr.rasterize(raster.ctx(),torch.cat([p_['clip'] for p_ in _LSP],0).contiguous(),_LSFi,(S,S))
+        for i_,p_ in enumerate(_LSP):p_['tri']=rb[i_].double()[...,3].long()-1;p_['done']=True
+        torch.cuda.current_stream().synchronize()
+    except BaseException as e_:   # e.g. CUDA OOM on a GPU crowded by other jobs: every pending start gets the same error and raises it
+        for p_ in _LSP:p_.pop('tri',None);p_['err']=e_;p_['done']=True   # in its own thread, so it leaves _pmap (callers can fall
+        raise                                                              # back) instead of all starts waiting forever
+    finally:_LSP.clear();_LSC.notify_all()
 def _tri_ls(clip):
     torch.cuda.current_stream().synchronize();p_={'clip':clip,'done':False}
     with _LSC:
         _LSP.append(p_)
         if len(_LSP)>=_LSA[0]:_ls_flush()
         else:_LSC.wait_for(lambda:p_['done'])
+    if 'err' in p_:raise p_.pop('err')                           # the batched rasterization failed in the flushing thread
     t_=p_['tri'];t_.record_stream(torch.cuda.current_stream())   # allocated on the flushing thread's stream: keep its block alive until
     return t_                                                      # this stream's queued kernels are done (else reuse races -> NaN)
 def render(q):
